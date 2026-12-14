@@ -254,8 +254,10 @@ def delete_meeting(conn, meeting_id: int) -> tuple[int, int]:
 # 5. Custom Fayetteville TN & FCS Scrapers
 # ==========================================
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8",
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Upgrade-Insecure-Requests": "1",
 }
 
 DOC_KEYWORDS = (
@@ -274,6 +276,14 @@ SKIP_KEYWORDS = (
 REVIZE_ROOT_PREFIXES = (
     "cms/", "documentcenter/", "document_center/", "revize/", "docs/", "_assets_/", "departments/", "government/"
 )
+
+def make_http_session(referer: str = "") -> requests.Session:
+    s = requests.Session()
+    hdrs = dict(HEADERS)
+    if referer:
+        hdrs["Referer"] = referer
+    s.headers.update(hdrs)
+    return s
 
 def resolve_portal_href(portal_url: str, base_tag_href: str, raw_href: str) -> str:
     raw_href = raw_href.strip()
@@ -294,7 +304,10 @@ def resolve_portal_href(portal_url: str, base_tag_href: str, raw_href: str) -> s
     return urljoin(portal_url, raw_href)
 
 def discover_portal_documents(portal_url: str, portal_label: str = "") -> list[dict]:
-    resp = requests.get(portal_url, headers=HEADERS, timeout=20)
+    parsed_p = urlparse(portal_url)
+    site_root = f"{parsed_p.scheme}://{parsed_p.netloc}/"
+    session = make_http_session(referer=site_root)
+    resp = session.get(portal_url, timeout=20)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
@@ -365,17 +378,18 @@ def discover_portal_documents(portal_url: str, portal_label: str = "") -> list[d
     return discovered[:45]
 
 def fetch_and_prepare_url(target_url: str):
-    req_headers = {**HEADERS, "Referer": target_url}
-    r = requests.get(target_url, headers=req_headers, timeout=25, allow_redirects=True)
+    parsed = urlparse(target_url)
+    site_root = f"{parsed.scheme}://{parsed.netloc}/"
+    session = make_http_session(referer=site_root)
+    r = session.get(target_url, timeout=25, allow_redirects=True)
 
     if r.status_code == 404:
-        parsed = urlparse(target_url)
         parts = [p for p in parsed.path.split("/") if p]
         for idx, segment in enumerate(parts):
             if segment.lower() in ("cms", "documentcenter", "document_center", "revize", "docs", "_assets_"):
                 root_retry_path = "/" + "/".join(parts[idx:])
                 retry_url = urlunparse((parsed.scheme, parsed.netloc, root_retry_path, "", parsed.query, ""))
-                r_retry = requests.get(retry_url, headers=req_headers, timeout=25, allow_redirects=True)
+                r_retry = session.get(retry_url, timeout=25, allow_redirects=True)
                 if r_retry.status_code == 200:
                     r = r_retry
                     break
@@ -399,7 +413,6 @@ def fetch_and_prepare_url(target_url: str):
 MODEL_ID = "gemini-3.5-flash-lite"
 
 def run_gemini_text(api_key: str, contents, config: types.GenerateContentConfig | None = None):
-    """Creates a fresh client per request so closed httpx clients are never reused across reruns."""
     clean_key = (api_key or "").strip()
     if not clean_key:
         raise ValueError("Gemini API key is missing.")
