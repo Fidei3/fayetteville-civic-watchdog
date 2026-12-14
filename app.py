@@ -907,6 +907,9 @@ if not get_setting(conn, "council_agenda_url", ""):
 if not get_setting(conn, "school_url", ""):
     set_setting(conn, "school_url", DEFAULT_SCHOOL_URL)
 
+if "show_first_visit_tutorial" not in st.session_state:
+    st.session_state["show_first_visit_tutorial"] = True
+
 # --- Sidebar: Town Configuration, Bid Threshold & Backups ---
 with st.sidebar:
     st.title("🏛️ Town Configuration")
@@ -956,6 +959,10 @@ with st.sidebar:
             set_setting(conn, k, v)
         st.success("Settings saved locally.")
 
+    if st.button("🎓 Show First-Time Guide", use_container_width=True):
+        st.session_state["show_first_visit_tutorial"] = True
+        st.rerun()
+
     st.divider()
     st.subheader("💽 Backups & CSV Exports")
     if Path(DB_PATH).exists():
@@ -987,6 +994,33 @@ with st.sidebar:
 
 st.title(f"🔍 {town}, {state} — Civic Watchdog")
 st.caption("Scan & Ingest first • Separate BMA & School Board tabs • Auto-analyze batch • Contract-splitting radar • Civic glossary • Human-approved Open Records.")
+
+# --- First-Time Visitor Tutorial Card ---
+if st.session_state.get("show_first_visit_tutorial"):
+    with st.container(border=True):
+        t_head1, t_head2 = st.columns([4.5, 1.3])
+        t_head1.markdown("### 👋 Welcome to Fayetteville Civic Watchdog — Quick 2-Minute Guide")
+        if t_head2.button("✖ Hide Guide", key="dismiss_tutorial_btn", use_container_width=True):
+            st.session_state["show_first_visit_tutorial"] = False
+            st.rerun()
+
+        g1, g2, g3, g4 = st.columns(4)
+        g1.markdown(
+            "**1. Set Your API Key**\n\n"
+            "Open the sidebar on the left and enter your **Gemini API Key** (unless a shared key is already configured)."
+        )
+        g2.markdown(
+            "**2. Scan & Analyze Packets**\n\n"
+            "Click **🔄 Scan All Fayetteville Portals** (or upload a PDF / paste a direct URL) and hit **⚡ Auto-Analyze All New**."
+        )
+        g3.markdown(
+            "**3. Check BMA, Schools & Terms**\n\n"
+            "Use the **🏛️ BMA** and **🏫 School Board (FCS)** tabs to review briefings, votes, and spending—and check **📖 Civic Glossary** for jargon."
+        )
+        g4.markdown(
+            "**4. Take Action & Back Up**\n\n"
+            "Draft public comments or stage Tennessee Public Records requests with approval controls, and download `.db` / `.csv` backups in the sidebar."
+        )
 
 if st.session_state.get("flash_notice"):
     st.toast(st.session_state["flash_notice"])
