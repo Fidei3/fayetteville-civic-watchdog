@@ -70,6 +70,7 @@ class WatchdogAlert(BaseModel):
 
 class MeetingAnalysis(BaseModel):
     meeting_date: str = Field(description="YYYY-MM-DD format if available")
+    meeting_year: str = Field(default="", description="4-digit meeting year YYYY, e.g. '2026'")
     body_name: str = Field(description="e.g., Board of Mayor and Aldermen, Fayetteville City Schools Board of Education")
     executive_summary: str
     key_alerts: list[WatchdogAlert] = Field(
@@ -79,11 +80,26 @@ class MeetingAnalysis(BaseModel):
     votes: list[VoteRecord]
 
 # ==========================================
-# 2. Local SQLite Database & Migrations
+# 2. Year Helpers, SQLite DB & Migrations
 # ==========================================
 DB_PATH = "civic_watchdog.db"
 UPLOAD_DIR = Path("saved_packets")
 UPLOAD_DIR.mkdir(exist_ok=True)
+
+def extract_year_from_text(*texts: str) -> str:
+    for txt in texts:
+        if not txt:
+            continue
+        match = re.search(r"\b(20\d{2})\b", str(txt))
+        if match:
+            return match.group(1)
+    return datetime.now().strftime("%Y")
+
+def resolve_meeting_year(analysis: MeetingAnalysis, source_title: str = "", source_url: str = "") -> str:
+    explicit = (analysis.meeting_year or "").strip()
+    if re.fullmatch(r"20\d{2}", explicit):
+        return explicit
+    return extract_year_from_text(analysis.meeting_date, explicit, source_title, source_url)
 
 def get_db():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -107,6 +123,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS meetings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             meeting_date TEXT,
+            meeting_year TEXT DEFAULT '',
             body_name TEXT,
             source_title TEXT,
             source_url TEXT DEFAULT '',
@@ -120,6 +137,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             meeting_id INTEGER,
             meeting_date TEXT,
+            meeting_year TEXT DEFAULT '',
             body_name TEXT,
             official_name TEXT,
             motion_summary TEXT,
@@ -131,6 +149,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             meeting_id INTEGER,
             meeting_date TEXT,
+            meeting_year TEXT DEFAULT '',
             body_name TEXT,
             vendor TEXT,
             amount_usd REAL,
@@ -155,13 +174,38 @@ def init_db():
         cur,
         "meetings",
         {
+            "meeting_year": "TEXT DEFAULT ''",
             "source_url": "TEXT DEFAULT ''",
             "local_pdf_path": "TEXT DEFAULT ''",
             "content_hash": "TEXT DEFAULT ''",
         },
     )
-    ensure_columns(cur, "votes", {"page_number": "INTEGER DEFAULT 1", "exact_quote": "TEXT DEFAULT ''"})
-    ensure_columns(cur, "spending", {"page_number": "INTEGER DEFAULT 1", "exact_quote": "TEXT DEFAULT ''"})
+    ensure_columns(
+        cur,
+        "votes",
+        {
+            "meeting_year": "TEXT DEFAULT ''",
+            "page_number": "INTEGER DEFAULT 1",
+            "exact_quote": "TEXT DEFAULT ''",
+        },
+    )
+    ensure_columns(
+        cur,
+        "spending",
+        {
+            "meeting_year": "TEXT DEFAULT ''",
+            "page_number": "INTEGER DEFAULT 1",
+            "exact_quote": "TEXT DEFAULT ''",
+        },
+    )
+
+    # Backfill blank meeting_year values for existing rows
+    for m_row in cur.execute("SELECT id, meeting_date, meeting_year, source_title, source_url, created_at FROM meetings WHERE COALESCE(meeting_year, '') = ''").fetchall():
+        yr = extract_year_from_text(m_row["meeting_date"], m_row["source_title"], m_row["source_url"], m_row["created_at"])
+        cur.execute("UPDATE meetings SET meeting_year = ? WHERE id = ?", (yr, m_row["id"]))
+        cur.execute("UPDATE votes SET meeting_year = ? WHERE meeting_id = ? AND COALESCE(meeting_year, '') = ''", (yr, m_row["id"]))
+        cur.execute("UPDATE spending SET meeting_year = ? WHERE meeting_id = ? AND COALESCE(meeting_year, '') = ''", (yr, m_row["id"]))
+
     conn.commit()
     return conn
 
@@ -213,7 +257,7 @@ def resolve_active_api_key(conn) -> tuple[str, str]:
     return "", "locked"
 
 # ==========================================
-# 3. Body Classification & Helpers
+# 3. Body & Year Filter Helpers
 # ==========================================
 def body_sql_filter(body_key: str, alias: str = "m") -> tuple[str, list]:
     col_body = f"LOWER(COALESCE({alias}.body_name, ''))"
@@ -233,6 +277,16 @@ def body_sql_filter(body_key: str, alias: str = "m") -> tuple[str, list]:
         )
         return clause, []
     return "1=1", []
+
+def year_sql_filter(selected_year: str, alias: str = "m") -> tuple[str, list]:
+    yr = (selected_year or "").strip()
+    if not yr or yr == "All Years":
+        return "1=1", []
+    col_yr = f"COALESCE({alias}.meeting_year, '')"
+    col_dt = f"COALESCE({alias}.meeting_date, '')"
+    col_cr = f"COALESCE({alias}.created_at, '')"
+    clause = f"({col_yr} = ? OR SUBSTR({col_dt}, 1, 4) = ? OR {col_dt} LIKE ? OR SUBSTR({col_cr}, 1, 4) = ?)"
+    return clause, [yr, yr, f"%{yr}%", yr]
 
 # ==========================================
 # 4. Duplicate Detection & Cleanup Helpers
@@ -391,6 +445,8 @@ def discover_portal_documents(portal_url: str, portal_label: str = "") -> list[d
 
             date_match = re.search(r"(\d{2}-\d{2}-20\d{2}|20\d{2}-\d{2}-\d{2})", parent_text)
             doc_date_hint = date_match.group(1) if date_match else ""
+            year_match = re.search(r"\b(20\d{2})\b", f"{display_title} {full_url} {doc_date_hint}")
+            year_hint = year_match.group(1) if year_match else ""
 
             seen_urls.add(norm_url)
             discovered.append({
@@ -399,10 +455,12 @@ def discover_portal_documents(portal_url: str, portal_label: str = "") -> list[d
                 "url": full_url,
                 "norm_url": norm_url,
                 "date_hint": doc_date_hint,
+                "year_hint": year_hint,
             })
 
     def sort_priority(item):
-        t = f"{item['title']} {item['url']} {item['date_hint']}"
+        yr = item.get("year_hint") or ""
+        t = f"{item['title']} {item['url']} {item['date_hint']} {yr}"
         if "2026" in t:
             return 0
         if "2025" in t:
@@ -464,9 +522,10 @@ def analyze_content(api_key: str, town: str, state: str, content_part, body_hint
     You are a non-partisan municipal watchdog analyst for {town}, {state}.
     {hint_line}Analyze this agenda or minutes document.
     1. Summarize what matters to local residents, parents, and taxpayers in plain English. When you use a municipal/budget/zoning term (such as grant, zoning, variance, ordinance, resolution, sole-source, enterprise fund, bond, or executive session), briefly clarify what it means in plain language.
-    2. Flag any no-bid/sole-source contracts, budget amendments, tax/rate increases, rezoning, debt issuance, grant conditions, or executive sessions.
-    3. Extract every dollar appropriation, disbursement total, grant, contract, or expenditure item.
-    4. Extract every roll-call or recorded vote by official name (including motion maker/seconder votes when recorded). If this is an upcoming agenda with no votes yet, return an empty list for votes.
+    2. Include meeting_date (YYYY-MM-DD if available) and meeting_year (4-digit year YYYY, e.g. '2026').
+    3. Flag any no-bid/sole-source contracts, budget amendments, tax/rate increases, rezoning, debt issuance, grant conditions, or executive sessions.
+    4. Extract every dollar appropriation, disbursement total, grant, contract, or expenditure item.
+    5. Extract every roll-call or recorded vote by official name (including motion maker/seconder votes when recorded). If this is an upcoming agenda with no votes yet, return an empty list for votes.
     IMPORTANT: For EVERY alert, spending_item, and vote, record the exact 1-based PDF page_number where it appears and a short 6-12 word verbatim exact_quote from that spot.
     """
     response = run_gemini_text(
@@ -488,14 +547,16 @@ def save_analysis(
     local_pdf_path: str = "",
     content_hash: str = "",
 ):
+    meeting_yr = resolve_meeting_year(analysis, source_title=source_title, source_url=source_url)
     cur = conn.cursor()
     alerts_payload = [a.model_dump() for a in analysis.key_alerts]
     cur.execute(
         """INSERT INTO meetings
-           (meeting_date, body_name, source_title, source_url, local_pdf_path, content_hash, executive_summary, alerts_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           (meeting_date, meeting_year, body_name, source_title, source_url, local_pdf_path, content_hash, executive_summary, alerts_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             analysis.meeting_date,
+            meeting_yr,
             analysis.body_name,
             source_title,
             source_url,
@@ -510,11 +571,12 @@ def save_analysis(
 
     for v in analysis.votes:
         cur.execute(
-            """INSERT INTO votes (meeting_id, meeting_date, body_name, official_name, motion_summary, vote, page_number, exact_quote)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO votes (meeting_id, meeting_date, meeting_year, body_name, official_name, motion_summary, vote, page_number, exact_quote)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 meeting_id,
                 analysis.meeting_date,
+                meeting_yr,
                 analysis.body_name,
                 v.official_name,
                 v.motion_summary,
@@ -525,11 +587,12 @@ def save_analysis(
         )
     for s in analysis.spending_items:
         cur.execute(
-            """INSERT INTO spending (meeting_id, meeting_date, body_name, vendor, amount_usd, purpose, funding_source, page_number, exact_quote)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO spending (meeting_id, meeting_date, meeting_year, body_name, vendor, amount_usd, purpose, funding_source, page_number, exact_quote)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 meeting_id,
                 analysis.meeting_date,
+                meeting_yr,
                 analysis.body_name,
                 s.vendor_or_recipient,
                 s.amount_usd,
@@ -631,10 +694,35 @@ def render_body_workspace(
 ):
     b_clause, b_params = body_sql_filter(body_key, alias="m")
 
-    order_default = "m.id DESC"
-    ordered_meetings = conn.execute(
-        f"SELECT m.* FROM meetings m WHERE {b_clause} ORDER BY {order_default}",
+    all_body_meetings = conn.execute(
+        f"SELECT m.* FROM meetings m WHERE {b_clause} ORDER BY m.id DESC",
         b_params,
+    ).fetchall()
+
+    available_years = sorted(
+        {
+            (m["meeting_year"] or "").strip() or extract_year_from_text(m["meeting_date"], m["source_title"], m["created_at"])
+            for m in all_body_meetings
+        },
+        reverse=True,
+    )
+    year_options = ["All Years"] + [y for y in available_years if y]
+
+    yr_col, _ = st.columns([1.4, 3.6])
+    selected_year = yr_col.selectbox(
+        "Filter by Year",
+        options=year_options,
+        index=0,
+        key=f"yr_filter_{body_key}",
+    )
+
+    y_clause, y_params = year_sql_filter(selected_year, alias="m")
+    combined_clause = f"({b_clause}) AND ({y_clause})"
+    combined_params = list(b_params) + list(y_params)
+
+    ordered_meetings = conn.execute(
+        f"SELECT m.* FROM meetings m WHERE {combined_clause} ORDER BY m.id DESC",
+        combined_params,
     ).fetchall()
 
     total_alerts_cnt = sum(len(json.loads(m["alerts_json"] or "[]")) for m in ordered_meetings)
@@ -644,10 +732,10 @@ def render_body_workspace(
         SELECT s.vendor, s.amount_usd, s.meeting_date, s.body_name, s.purpose
         FROM spending s
         LEFT JOIN meetings m ON s.meeting_id = m.id
-        WHERE s.amount_usd > 0 AND ({b_clause})
+        WHERE s.amount_usd > 0 AND ({combined_clause})
         """,
         conn,
-        params=b_params,
+        params=combined_params,
     )
 
     total_spend_amt = float(df_all_spend["amount_usd"].sum()) if not df_all_spend.empty else 0.0
@@ -675,11 +763,12 @@ def render_body_workspace(
             })
 
     # --- At-a-Glance Summary Strip ---
+    yr_suffix = f" ({selected_year})" if selected_year != "All Years" else ""
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Briefings Tracked", len(ordered_meetings))
-    m2.metric("Watchdog Alerts", total_alerts_cnt)
-    m3.metric("Tracked Spending", f"${total_spend_amt:,.0f}")
-    m4.metric("Potential Contract Splits", split_flags_cnt)
+    m1.metric(f"Briefings{yr_suffix}", len(ordered_meetings))
+    m2.metric(f"Alerts{yr_suffix}", total_alerts_cnt)
+    m3.metric(f"Spending{yr_suffix}", f"${total_spend_amt:,.0f}")
+    m4.metric(f"Potential Splits{yr_suffix}", split_flags_cnt)
 
     render_inline_jargon_helper(api_key, town, state, key_prefix=f"inline_{body_key}")
 
@@ -724,6 +813,7 @@ def render_body_workspace(
             if search_q:
                 haystack = " ".join([
                     m["meeting_date"] or "",
+                    m["meeting_year"] or "",
                     m["body_name"] or "",
                     m["source_title"] or "",
                     m["executive_summary"] or "",
@@ -733,10 +823,10 @@ def render_body_workspace(
                     continue
             filtered_meetings.append(m)
 
-        st.caption(f"Showing {len(filtered_meetings)} of {len(sorted_meetings)} briefings")
+        st.caption(f"Showing {len(filtered_meetings)} of {len(sorted_meetings)} briefings{yr_suffix}")
 
         if not filtered_meetings:
-            st.info(f"No {section_label} briefings match yet. Scan or upload a packet in **🗂️ Scan & Ingest All**.")
+            st.info(f"No {section_label} briefings match{yr_suffix} yet. Scan or upload a packet in **🗂️ Scan & Ingest All**.")
 
         for idx_m, m in enumerate(filtered_meetings):
             vote_cnt = conn.execute("SELECT COUNT(*) AS c FROM votes WHERE meeting_id = ?", (m["id"],)).fetchone()["c"]
@@ -833,7 +923,7 @@ def render_body_workspace(
     # --- Repeat-Vendor & Contract-Splitting Radar ---
     st.divider()
     rad_h1, rad_h2 = st.columns([3.2, 1.4])
-    rad_h1.subheader(f"🚨 {section_label} — Repeat-Vendor & Contract-Splitting Radar")
+    rad_h1.subheader(f"🚨 {section_label}{yr_suffix} — Repeat-Vendor & Contract-Splitting Radar")
     flagged_only = rad_h2.checkbox("Only flagged / repeat vendors", value=False, key=f"flagonly_{body_key}")
 
     if rollup_rows:
@@ -850,14 +940,14 @@ def render_body_workspace(
             },
         )
     else:
-        st.info(f"No {section_label} spending items recorded yet.")
+        st.info(f"No {section_label} spending items recorded{yr_suffix} yet.")
 
     # --- Spending & Voting Tables ---
     st.divider()
     col_m, col_v = st.columns(2)
 
     with col_m:
-        st.subheader(f"💵 {section_label} Spending")
+        st.subheader(f"💵 {section_label}{yr_suffix} Spending")
         vendor_search = st.text_input("Filter spending by vendor, purpose, or fund", key=f"vsearch_{body_key}")
         query_m = f"""
             SELECT
@@ -874,9 +964,9 @@ def render_body_workspace(
                 COALESCE(m.source_title, '') AS source_title
             FROM spending s
             LEFT JOIN meetings m ON s.meeting_id = m.id
-            WHERE ({b_clause})
+            WHERE ({combined_clause})
         """
-        params_m = list(b_params)
+        params_m = list(combined_params)
         if vendor_search:
             query_m += " AND (s.vendor LIKE ? OR s.purpose LIKE ? OR s.funding_source LIKE ?)"
             like = f"%{vendor_search}%"
@@ -902,10 +992,10 @@ def render_body_workspace(
                 },
             )
         else:
-            st.info(f"No {section_label} spending items recorded yet.")
+            st.info(f"No {section_label} spending items recorded{yr_suffix} yet.")
 
     with col_v:
-        st.subheader(f"🗳️ {section_label} Votes")
+        st.subheader(f"🗳️ {section_label}{yr_suffix} Votes")
         vote_search = st.text_input("Filter votes by official name or motion", key=f"votesearch_{body_key}")
         query_v = f"""
             SELECT
@@ -921,9 +1011,9 @@ def render_body_workspace(
                 COALESCE(m.source_title, '') AS source_title
             FROM votes v
             LEFT JOIN meetings m ON v.meeting_id = m.id
-            WHERE ({b_clause})
+            WHERE ({combined_clause})
         """
-        params_v = list(b_params)
+        params_v = list(combined_params)
         if vote_search:
             query_v += " AND (v.official_name LIKE ? OR v.motion_summary LIKE ?)"
             like = f"%{vote_search}%"
@@ -948,7 +1038,7 @@ def render_body_workspace(
                 },
             )
         else:
-            st.info(f"No {section_label} roll-call votes recorded yet.")
+            st.info(f"No {section_label} roll-call votes recorded{yr_suffix} yet.")
 
 # ==========================================
 # 8. Streamlit Web UI
@@ -1088,7 +1178,7 @@ if st.session_state.get("show_first_visit_tutorial"):
         g_col1.markdown(
             "**Quick Start:** **1)** Enter the access PIN or your own Gemini API key in the sidebar if prompted • "
             "**2)** Scan Fayetteville portals or upload a PDF below and click **Auto-Analyze** • "
-            "**3)** Browse **🏛️ BMA** and **🏫 School Board (FCS)** for briefings, spending radar, and votes • "
+            "**3)** Browse **🏛️ BMA** and **🏫 School Board (FCS)** by year for briefings, spending radar, and votes • "
             "**4)** Use **📖 Civic Glossary** for unfamiliar terms or **📬 Open Records Queue** to draft requests."
         )
         if g_col2.button("Dismiss", key="dismiss_tutorial_btn", use_container_width=True):
@@ -1197,14 +1287,30 @@ with tab_ingest:
 
             if st.session_state.get("discovered_links"):
                 st.divider()
-                opt_c1, opt_c2 = st.columns(2)
+                scan_years = sorted(
+                    {item.get("year_hint", "") for item in st.session_state["discovered_links"] if item.get("year_hint")},
+                    reverse=True,
+                )
+                opt_y, opt_c1, opt_c2 = st.columns([1.3, 1.3, 1.4])
+                portal_year_filter = opt_y.selectbox(
+                    "Scan Year",
+                    options=["All Years"] + scan_years,
+                    index=0,
+                    label_visibility="collapsed",
+                    key="portal_yr_sel",
+                )
                 hide_done = opt_c1.checkbox("Show only 🆕 new", value=False, key="hide_done_chk")
                 auto_after_scan = opt_c2.checkbox(
-                    "Auto-run on future scans",
+                    "Auto-run on scans",
                     value=st.session_state.get("auto_analyze_on_scan", False),
                     key="auto_scan_chk",
                 )
                 st.session_state["auto_analyze_on_scan"] = auto_after_scan
+
+                year_scoped_links = [
+                    item for item in st.session_state["discovered_links"]
+                    if portal_year_filter == "All Years" or item.get("year_hint") == portal_year_filter
+                ]
 
                 saved_rows = conn.execute(
                     "SELECT source_url, source_title, meeting_date, body_name, content_hash FROM meetings"
@@ -1238,12 +1344,12 @@ with tab_ingest:
                     return False
 
                 new_items = [
-                    item for item in st.session_state["discovered_links"]
+                    item for item in year_scoped_links
                     if not is_already_analyzed(item)
                 ]
 
                 act_col1, act_col2 = st.columns([2.0, 1.4])
-                act_col1.caption(f"{len(st.session_state['discovered_links'])} found • **{len(new_items)} unanalyzed**")
+                act_col1.caption(f"{len(year_scoped_links)} matching • **{len(new_items)} unanalyzed**")
                 run_batch = act_col2.button(
                     f"⚡ Auto-Analyze ({len(new_items)})",
                     type="primary",
@@ -1288,16 +1394,17 @@ with tab_ingest:
                         st.rerun()
 
                 links_to_show = [
-                    item for item in st.session_state["discovered_links"]
+                    item for item in year_scoped_links
                     if not (hide_done and is_already_analyzed(item))
                 ]
                 with st.container(height=290):
                     for idx, item in enumerate(links_to_show):
                         already = is_already_analyzed(item)
                         status_tag = "✅ Analyzed" if already else "🆕 NEW"
+                        yr_badge = f" `[{item['year_hint']}]`" if item.get("year_hint") else ""
                         date_note = f" *({item['date_hint']})*" if item.get("date_hint") else ""
                         c1, c2 = st.columns([4.2, 1.2])
-                        c1.markdown(f"`{status_tag}` **[{item['portal']}]** [{item['title']}]({item['url']}){date_note}")
+                        c1.markdown(f"`{status_tag}`{yr_badge} **[{item['portal']}]** [{item['title']}]({item['url']}){date_note}")
                         if c2.button("Re-run" if already else "Analyze", key=f"dl_{idx}", disabled=(already and not st.session_state.get("force_up", False))):
                             if not api_key:
                                 st.error("Enter the access PIN or your own Gemini API key in the sidebar first.")
@@ -1594,13 +1701,30 @@ with tab_ask:
     st.subheader(f"🔎 Ask the {town} Record")
     st.caption("Ask plain-English questions across analyzed BMA and School Board briefings, spending items, and votes.")
 
+    ask_years_rows = conn.execute("SELECT meeting_date, meeting_year, source_title, created_at FROM meetings").fetchall()
+    ask_year_list = sorted(
+        {
+            (r["meeting_year"] or "").strip() or extract_year_from_text(r["meeting_date"], r["source_title"], r["created_at"])
+            for r in ask_years_rows
+        },
+        reverse=True,
+    )
+    ask_yr_col, _ = st.columns([1.4, 3.6])
+    ask_selected_year = ask_yr_col.selectbox(
+        "Scope Question to Year",
+        options=["All Years"] + [y for y in ask_year_list if y],
+        index=0,
+        key="ask_yr_sel",
+    )
+
     s_q1, s_q2, s_q3 = st.columns(3)
+    yr_label_txt = f" in {ask_selected_year}" if ask_selected_year != "All Years" else ""
     if s_q1.button("💡 Biggest spending items", use_container_width=True):
-        st.session_state["ask_q_input"] = "What are the largest spending items in the record so far, and for what purpose?"
+        st.session_state["ask_q_input"] = f"What are the largest spending items{yr_label_txt}, and for what purpose?"
     if s_q2.button("💡 Any red-flag alerts?", use_container_width=True):
-        st.session_state["ask_q_input"] = "Summarize all watchdog alerts and potential red flags across recent meetings."
+        st.session_state["ask_q_input"] = f"Summarize all watchdog alerts and potential red flags{yr_label_txt}."
     if s_q3.button("💡 Recent recorded votes", use_container_width=True):
-        st.session_state["ask_q_input"] = "List recent recorded votes by official and how they voted."
+        st.session_state["ask_q_input"] = f"List recorded votes by official and how they voted{yr_label_txt}."
 
     question = st.text_input(
         "Your Question",
@@ -1611,15 +1735,34 @@ with tab_ask:
         if not api_key or not question.strip():
             st.error("Provide a valid PIN or Gemini API key and a question.")
         else:
-            m_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, source_title, source_url, executive_summary, alerts_json FROM meetings ORDER BY meeting_date DESC LIMIT 40").fetchall()]
-            s_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, vendor, amount_usd, purpose, funding_source, page_number FROM spending ORDER BY meeting_date DESC LIMIT 200").fetchall()]
-            v_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, official_name, motion_summary, vote, page_number FROM votes ORDER BY meeting_date DESC LIMIT 250").fetchall()]
+            ay_clause, ay_params = year_sql_filter(ask_selected_year, alias="m")
+            m_ctx = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT m.meeting_date, m.meeting_year, m.body_name, m.source_title, m.source_url, m.executive_summary, m.alerts_json FROM meetings m WHERE {ay_clause} ORDER BY m.meeting_date DESC LIMIT 40",
+                    ay_params,
+                ).fetchall()
+            ]
+            s_ctx = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT s.meeting_date, s.meeting_year, s.body_name, s.vendor, s.amount_usd, s.purpose, s.funding_source, s.page_number FROM spending s LEFT JOIN meetings m ON s.meeting_id = m.id WHERE {ay_clause} ORDER BY s.meeting_date DESC LIMIT 200",
+                    ay_params,
+                ).fetchall()
+            ]
+            v_ctx = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT v.meeting_date, v.meeting_year, v.body_name, v.official_name, v.motion_summary, v.vote, v.page_number FROM votes v LEFT JOIN meetings m ON v.meeting_id = m.id WHERE {ay_clause} ORDER BY v.meeting_date DESC LIMIT 250",
+                    ay_params,
+                ).fetchall()
+            ]
 
             if not m_ctx:
-                st.warning("No meetings in the database yet. Scan or upload a packet in **🗂️ Scan & Ingest All** first.")
+                st.warning(f"No meetings found in the database{yr_label_txt}. Scan or upload a packet in **🗂️ Scan & Ingest All** first.")
             else:
                 q_prompt = f"""
-                Answer the user's question strictly using ONLY the local {town}, {state} municipal archive provided below.
+                Answer the user's question strictly using ONLY the local {town}, {state} municipal archive provided below (Year filter: {ask_selected_year}).
                 If the answer is not in the archive, clearly state what records are missing rather than guessing.
                 For every fact, dollar figure, or vote you mention, cite the exact Meeting Date, Body Name, and Page Number (and include markdown links if source_url is available).
 
