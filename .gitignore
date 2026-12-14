@@ -1,0 +1,7 @@
+venv/
+__pycache__/
+*.pyc
+civic_watchdog.db
+saved_packets/
+.streamlit/secrets.toml
+.DS_Store
