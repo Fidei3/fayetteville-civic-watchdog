@@ -177,17 +177,40 @@ def set_setting(conn, key: str, value: str):
     )
     conn.commit()
 
-def resolve_api_key(conn) -> str:
+def resolve_access_pin() -> str:
+    try:
+        secret_pin = str(st.secrets.get("APP_ACCESS_PIN", "")).strip()
+        if secret_pin:
+            return secret_pin
+    except Exception:
+        pass
+    return (os.environ.get("APP_ACCESS_PIN") or "").strip()
+
+def get_server_gemini_key() -> str:
     env_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if env_key:
         return env_key
     try:
-        secret_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
-        if secret_key:
-            return secret_key
+        return str(st.secrets.get("GEMINI_API_KEY", "")).strip()
     except Exception:
-        pass
-    return (get_setting(conn, "api_key", "") or "").strip()
+        return ""
+
+def resolve_active_api_key(conn) -> tuple[str, str]:
+    """Returns (active_key, mode) where mode is 'user', 'server', 'locked', or 'none'."""
+    user_key = (get_setting(conn, "api_key", "") or "").strip()
+    if user_key:
+        return user_key, "user"
+
+    server_key = get_server_gemini_key()
+    if not server_key:
+        return "", "none"
+
+    required_pin = resolve_access_pin()
+    entered_pin = (st.session_state.get("entered_access_pin") or "").strip()
+    if not required_pin or entered_pin == required_pin:
+        return server_key, "server"
+
+    return "", "locked"
 
 # ==========================================
 # 3. Body Classification & Helpers
@@ -427,7 +450,7 @@ MODEL_ID = "gemini-3.5-flash-lite"
 def run_gemini_text(api_key: str, contents, config: types.GenerateContentConfig | None = None):
     clean_key = (api_key or "").strip()
     if not clean_key:
-        raise ValueError("Gemini API key is missing.")
+        raise ValueError("Enter a valid access PIN or your own Gemini API key in the sidebar first.")
     with genai.Client(api_key=clean_key) as client:
         return client.models.generate_content(
             model=MODEL_ID,
@@ -580,7 +603,7 @@ def render_inline_jargon_helper(api_key: str, town: str, state: str, key_prefix:
             if not custom_q.strip():
                 st.warning("Type a term or phrase above.")
             elif not api_key:
-                st.info("Enter a Gemini API key in the sidebar for custom explanations, or select a term above.")
+                st.info("Enter the access PIN or your own Gemini API key in the sidebar for custom explanations, or pick a term above.")
             else:
                 with st.spinner("Looking up civic definition..."):
                     exp = run_gemini_text(
@@ -951,12 +974,19 @@ if "show_first_visit_tutorial" not in st.session_state:
 with st.sidebar:
     st.title("⚙️ Watchdog Controls")
 
-    with st.expander("1. AI Key & Resident Info", expanded=True):
+    with st.expander("1. AI Key, PIN & Resident Info", expanded=True):
+        st.text_input(
+            "Access PIN (if using shared key)",
+            value=st.session_state.get("entered_access_pin", ""),
+            type="password",
+            key="entered_access_pin",
+            help="Optional passcode to unlock the app host's shared Gemini key.",
+        )
         api_key_input = st.text_input(
-            "Gemini API Key",
+            "Your Own Gemini API Key (optional)",
             value=get_setting(conn, "api_key", ""),
             type="password",
-            help="Leave blank if GEMINI_API_KEY is set in environment or Streamlit Secrets.",
+            help="Leave blank to use the shared app key (with PIN if enabled).",
         )
         town = st.text_input("Town / City", value=get_setting(conn, "town", DEFAULT_TOWN))
         state = st.text_input("State", value=get_setting(conn, "state", DEFAULT_STATE))
@@ -1035,25 +1065,29 @@ with st.sidebar:
             use_container_width=True,
         )
 
-api_key = resolve_api_key(conn)
+api_key, key_mode = resolve_active_api_key(conn)
 
 # --- Clean Header & AI Status Badge ---
-h_left, h_right = st.columns([4.2, 1.3])
+h_left, h_right = st.columns([4.2, 1.5])
 h_left.title(f"🔍 {town}, {state} — Civic Watchdog")
 with h_right:
     st.write("")
-    if api_key:
-        st.success("✅ AI Analysis Ready")
+    if key_mode == "user":
+        st.success("✅ AI Ready (Personal Key)")
+    elif key_mode == "server":
+        st.success("✅ AI Ready (Shared Key)")
+    elif key_mode == "locked":
+        st.warning("🔒 Enter PIN or Own Key")
     else:
-        st.warning("🔑 Add Gemini API Key in Sidebar")
+        st.warning("🔑 Add Gemini API Key")
 
 # --- Compact Dismissible First-Visit Guide ---
 if st.session_state.get("show_first_visit_tutorial"):
     with st.container(border=True):
         g_col1, g_col2 = st.columns([5.2, 1.0])
         g_col1.markdown(
-            "**Quick Start:** **1)** Add a Gemini API key in the sidebar if needed • "
-            "**2)** Scan Fayetteville portals or upload a PDF below and click **Auto-Analyze All New** • "
+            "**Quick Start:** **1)** Enter the access PIN or your own Gemini API key in the sidebar if prompted • "
+            "**2)** Scan Fayetteville portals or upload a PDF below and click **Auto-Analyze** • "
             "**3)** Browse **🏛️ BMA** and **🏫 School Board (FCS)** for briefings, spending radar, and votes • "
             "**4)** Use **📖 Civic Glossary** for unfamiliar terms or **📬 Open Records Queue** to draft requests."
         )
@@ -1146,7 +1180,7 @@ with tab_ingest:
                                 if dup_h and not st.session_state.get("force_up", False):
                                     st.warning(f"⚠️ Duplicate file already saved: **{dup_h['body_name']} ({dup_h['meeting_date']})**.")
                                 elif not api_key:
-                                    st.error("Enter a Gemini API key in the sidebar first.")
+                                    st.error("Enter the access PIN or your own Gemini API key in the sidebar first.")
                                 else:
                                     with st.spinner("Downloading & analyzing document..."):
                                         analysis = analyze_content(api_key, town, state, part, body_hint=final_url)
@@ -1221,7 +1255,7 @@ with tab_ingest:
                 trigger_batch = run_batch or st.session_state.pop("trigger_auto_batch", False)
                 if trigger_batch and new_items:
                     if not api_key:
-                        st.error("Enter a Gemini API key in the sidebar first.")
+                        st.error("Enter the access PIN or your own Gemini API key in the sidebar first.")
                     else:
                         prog = st.progress(0.0, text="Starting batch analysis...")
                         status_box = st.empty()
@@ -1266,7 +1300,7 @@ with tab_ingest:
                         c1.markdown(f"`{status_tag}` **[{item['portal']}]** [{item['title']}]({item['url']}){date_note}")
                         if c2.button("Re-run" if already else "Analyze", key=f"dl_{idx}", disabled=(already and not st.session_state.get("force_up", False))):
                             if not api_key:
-                                st.error("Enter a Gemini API key in the sidebar first.")
+                                st.error("Enter the access PIN or your own Gemini API key in the sidebar first.")
                             else:
                                 with st.spinner(f"Analyzing {item['title']}..."):
                                     part, c_hash, _, final_u = fetch_and_prepare_url(item["url"])
@@ -1288,7 +1322,7 @@ with tab_ingest:
 
             if uploaded_pdf and st.button("Analyze Uploaded PDF", type="primary"):
                 if not api_key:
-                    st.error("Enter a Gemini API key in the sidebar first.")
+                    st.error("Enter the access PIN or your own Gemini API key in the sidebar first.")
                 else:
                     raw_bytes = uploaded_pdf.read()
                     c_hash = compute_hash(raw_bytes)
@@ -1318,7 +1352,7 @@ with tab_ingest:
             pasted_text = st.text_area("Or paste agenda / minutes text", height=120, placeholder="Paste text from a packet or minutes page...")
             if pasted_text and st.button("Analyze Pasted Text"):
                 if not api_key:
-                    st.error("Enter a Gemini API key in the sidebar first.")
+                    st.error("Enter the access PIN or your own Gemini API key in the sidebar first.")
                 else:
                     c_hash = compute_hash(pasted_text)
                     dup = find_existing_meeting(conn, content_hash=c_hash)
@@ -1401,7 +1435,7 @@ with tab_comments:
 
     if st.button("Draft Spoken Comment", type="primary"):
         if not api_key or not c_topic:
-            st.error("Provide a Gemini API key and an agenda item or issue.")
+            st.error("Provide a valid PIN or Gemini API key and an agenda item or issue.")
         else:
             votes_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, official_name, motion_summary, vote FROM votes ORDER BY meeting_date DESC LIMIT 50").fetchall()]
             spend_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, vendor, amount_usd, purpose FROM spending ORDER BY meeting_date DESC LIMIT 50").fetchall()]
@@ -1449,7 +1483,7 @@ with tab_foia:
 
             if st.button("Generate & Stage Draft", type="primary", use_container_width=True):
                 if not api_key or not foia_records:
-                    st.error("Provide a Gemini API key and describe the records requested.")
+                    st.error("Provide a valid PIN or Gemini API key and describe the records requested.")
                 else:
                     tpra_note = (
                         "Cite the Tennessee Public Records Act (T.C.A. § 10-7-503 et seq.), including the 7-business-day response requirement under T.C.A. § 10-7-503(a)(2)(B), and note that the requester is a Tennessee citizen."
@@ -1575,7 +1609,7 @@ with tab_ask:
     )
     if st.button("Search Local Archive", type="primary"):
         if not api_key or not question.strip():
-            st.error("Enter a Gemini API key and a question.")
+            st.error("Provide a valid PIN or Gemini API key and a question.")
         else:
             m_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, source_title, source_url, executive_summary, alerts_json FROM meetings ORDER BY meeting_date DESC LIMIT 40").fetchall()]
             s_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, vendor, amount_usd, purpose, funding_source, page_number FROM spending ORDER BY meeting_date DESC LIMIT 200").fetchall()]
@@ -1636,7 +1670,7 @@ with tab_glossary:
         if not custom_term.strip():
             st.warning("Enter a term or phrase above.")
         elif not api_key:
-            st.error("Enter a Gemini API key in the sidebar first.")
+            st.error("Enter the access PIN or your own Gemini API key in the sidebar first.")
         else:
             with st.spinner("Generating plain-English explanation..."):
                 exp_res = run_gemini_text(
