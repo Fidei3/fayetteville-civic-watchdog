@@ -177,6 +177,18 @@ def set_setting(conn, key: str, value: str):
     )
     conn.commit()
 
+def resolve_api_key(conn) -> str:
+    env_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    try:
+        secret_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+        if secret_key:
+            return secret_key
+    except Exception:
+        pass
+    return (get_setting(conn, "api_key", "") or "").strip()
+
 # ==========================================
 # 3. Body Classification & Helpers
 # ==========================================
@@ -549,9 +561,9 @@ def send_smtp_email(conn, to_email: str, subject: str, body: str):
 # 7. Reusable Body Workspace & Glossary UI
 # ==========================================
 def render_inline_jargon_helper(api_key: str, town: str, state: str, key_prefix: str):
-    with st.expander("💡 Quick Term Explainer (Grants, Zoning Codes, Contracts & More)"):
+    with st.expander("💡 Quick Term Explainer (Grants, Zoning Codes, Contracts & More)", expanded=False):
         preset = st.selectbox(
-            "Pick a common civic term",
+            "Common civic & budget terms",
             ["-- Select a term --"] + list(CIVIC_GLOSSARY.keys()),
             key=f"{key_prefix}_preset",
         )
@@ -559,8 +571,8 @@ def render_inline_jargon_helper(api_key: str, town: str, state: str, key_prefix:
             st.info(f"**{preset}:** {CIVIC_GLOSSARY[preset]}")
 
         custom_q = st.text_input(
-            "Or ask what a specific phrase from an agenda/minutes means",
-            placeholder="e.g., What does 'R-2 zoning with PUD overlay' or 'Title I carryover' mean?",
+            "Or ask about a phrase from a packet",
+            placeholder="e.g., What does 'R-2 zoning' or 'Title I carryover' mean?",
             key=f"{key_prefix}_custom_q",
         )
         ans_key = f"{key_prefix}_custom_ans"
@@ -568,7 +580,7 @@ def render_inline_jargon_helper(api_key: str, town: str, state: str, key_prefix:
             if not custom_q.strip():
                 st.warning("Type a term or phrase above.")
             elif not api_key:
-                st.info("Add your Gemini API key in the sidebar for custom term explanations—or pick a term from the dropdown above for an instant offline definition.")
+                st.info("Enter a Gemini API key in the sidebar for custom explanations, or select a term above.")
             else:
                 with st.spinner("Looking up civic definition..."):
                     exp = run_gemini_text(
@@ -592,49 +604,97 @@ def render_body_workspace(
     section_label: str,
     bid_threshold: int,
     force_upload: bool,
+    archive_expanded_default: bool = True,
 ):
+    b_clause, b_params = body_sql_filter(body_key, alias="m")
+
+    order_default = "m.id DESC"
+    ordered_meetings = conn.execute(
+        f"SELECT m.* FROM meetings m WHERE {b_clause} ORDER BY {order_default}",
+        b_params,
+    ).fetchall()
+
+    total_alerts_cnt = sum(len(json.loads(m["alerts_json"] or "[]")) for m in ordered_meetings)
+
+    df_all_spend = pd.read_sql_query(
+        f"""
+        SELECT s.vendor, s.amount_usd, s.meeting_date, s.body_name, s.purpose
+        FROM spending s
+        LEFT JOIN meetings m ON s.meeting_id = m.id
+        WHERE s.amount_usd > 0 AND ({b_clause})
+        """,
+        conn,
+        params=b_params,
+    )
+
+    total_spend_amt = float(df_all_spend["amount_usd"].sum()) if not df_all_spend.empty else 0.0
+    split_flags_cnt = 0
+    rollup_rows = []
+    if not df_all_spend.empty:
+        df_all_spend["norm_vendor"] = df_all_spend["vendor"].str.strip().str.upper()
+        for _, grp in df_all_spend.groupby("norm_vendor"):
+            payments = len(grp)
+            total_amt = float(grp["amount_usd"].sum())
+            max_single = float(grp["amount_usd"].max())
+            display_v = grp["vendor"].iloc[0]
+            dates_str = ", ".join(sorted(set(grp["meeting_date"].astype(str))))
+            is_split_flag = payments >= 2 and max_single < bid_threshold and total_amt >= bid_threshold
+            if is_split_flag:
+                split_flags_cnt += 1
+            status_flag = "🔴 Potential Split" if is_split_flag else ("🟠 Repeat Vendor" if payments >= 2 else "⚪ Single Item")
+            rollup_rows.append({
+                "Flag": status_flag,
+                "Vendor / Recipient": display_v,
+                "Payments": payments,
+                "Cumulative Total": total_amt,
+                "Largest Single Item": max_single,
+                "Meetings": dates_str,
+            })
+
+    # --- At-a-Glance Summary Strip ---
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Briefings Tracked", len(ordered_meetings))
+    m2.metric("Watchdog Alerts", total_alerts_cnt)
+    m3.metric("Tracked Spending", f"${total_spend_amt:,.0f}")
+    m4.metric("Potential Contract Splits", split_flags_cnt)
+
     render_inline_jargon_helper(api_key, town, state, key_prefix=f"inline_{body_key}")
 
-    b_clause, b_params = body_sql_filter(body_key, alias="m")
-    total_body_meetings = conn.execute(
-        f"SELECT COUNT(*) AS c FROM meetings m WHERE {b_clause}",
-        b_params,
-    ).fetchone()["c"]
-
-    with st.expander(f"📌 {section_label} — Meeting Briefings ({total_body_meetings} total)", expanded=True):
-        hdr_col, sort_col, exp_col = st.columns([2.6, 1.2, 1.0])
-        hdr_col.caption("Filter briefings below, or use the mode selector on the right to expand/collapse individual meeting cards.")
-        sort_choice = sort_col.selectbox(
+    # --- Meeting Briefings Section ---
+    with st.expander(f"📌 {section_label} — Meeting Briefings ({len(ordered_meetings)})", expanded=archive_expanded_default):
+        c_search, c_sort, c_exp, c_alerts = st.columns([2.6, 1.2, 1.0, 1.0])
+        briefing_search = c_search.text_input(
+            "Search briefings",
+            placeholder="Search topic, zoning, grant, vendor, or date...",
+            label_visibility="collapsed",
+            key=f"bsearch_{body_key}",
+        )
+        sort_choice = c_sort.selectbox(
             "Sort by",
             ["Most Recently Analyzed", "Meeting Date (Newest)"],
             label_visibility="collapsed",
             key=f"sort_{body_key}",
         )
-        expand_mode = exp_col.selectbox(
-            "Expand mode",
+        expand_mode = c_exp.selectbox(
+            "Cards",
             ["Top Only", "Expand All", "Collapse All"],
             label_visibility="collapsed",
             key=f"exp_{body_key}",
         )
+        only_with_alerts = c_alerts.checkbox("⚠️ Alerts only", value=False, key=f"alertonly_{body_key}")
 
-        f_col1, f_col2 = st.columns([3.4, 1.2])
-        briefing_search = f_col1.text_input(
-            "Search briefings",
-            placeholder=f"Search {section_label} briefings by keyword, zoning code, grant, vendor, or date...",
-            label_visibility="collapsed",
-            key=f"bsearch_{body_key}",
-        )
-        only_with_alerts = f_col2.checkbox("⚠️ Only w/ alerts", value=False, key=f"alertonly_{body_key}")
-
-        order_clause = "m.id DESC" if sort_choice == "Most Recently Analyzed" else "m.meeting_date DESC, m.id DESC"
-        ordered_meetings = conn.execute(
-            f"SELECT m.* FROM meetings m WHERE {b_clause} ORDER BY {order_clause}",
-            b_params,
-        ).fetchall()
+        if sort_choice == "Meeting Date (Newest)":
+            sorted_meetings = sorted(
+                ordered_meetings,
+                key=lambda r: (r["meeting_date"] or "", r["id"] or 0),
+                reverse=True,
+            )
+        else:
+            sorted_meetings = ordered_meetings
 
         search_q = briefing_search.strip().lower()
         filtered_meetings = []
-        for m in ordered_meetings:
+        for m in sorted_meetings:
             alerts_raw = json.loads(m["alerts_json"] or "[]")
             if only_with_alerts and len(alerts_raw) == 0:
                 continue
@@ -650,7 +710,7 @@ def render_body_workspace(
                     continue
             filtered_meetings.append(m)
 
-        st.caption(f"Showing **{len(filtered_meetings)}** of **{len(ordered_meetings)}** {section_label} briefings")
+        st.caption(f"Showing {len(filtered_meetings)} of {len(sorted_meetings)} briefings")
 
         if not filtered_meetings:
             st.info(f"No {section_label} briefings match yet. Scan or upload a packet in **🗂️ Scan & Ingest All**.")
@@ -672,22 +732,20 @@ def render_body_workspace(
                 f"📌 {m['meeting_date']} — {m['body_name']} ({m['source_title']}) • {spend_cnt} spending / {vote_cnt} votes{alert_badge}",
                 expanded=is_exp,
             ):
-                top_meta, top_del = st.columns([5, 1.3])
+                top_meta, top_del = st.columns([5.2, 1.1])
                 with top_meta:
-                    if m["source_url"]:
-                        st.caption(f"🔗 Source Document: [{m['source_title']}]({m['source_url']}) | Analyzed: {m['created_at'][:16].replace('T', ' ')}")
-                    else:
-                        st.caption(f"📄 Source: {m['source_title']} | Analyzed: {m['created_at'][:16].replace('T', ' ')}")
+                    src_part = f"[{m['source_title']}]({m['source_url']})" if m["source_url"] else m["source_title"]
+                    st.caption(f"Source: {src_part} • Analyzed {m['created_at'][:16].replace('T', ' ')}")
                 with top_del:
-                    if st.button("🗑️ Delete Meeting", key=f"ask_del_{body_key}_{m['id']}", use_container_width=True):
+                    if st.button("🗑️ Delete", key=f"ask_del_{body_key}_{m['id']}", use_container_width=True):
                         st.session_state[f"confirm_del_{m['id']}"] = True
 
                 if st.session_state.get(f"confirm_del_{m['id']}"):
                     st.error(
-                        f"Permanently delete **{m['body_name']} ({m['meeting_date']})** along with its **{spend_cnt} spending row(s)** and **{vote_cnt} vote record(s)**?"
+                        f"Permanently delete **{m['body_name']} ({m['meeting_date']})** along with **{spend_cnt} spending row(s)** and **{vote_cnt} vote record(s)**?"
                     )
-                    dc1, dc2, _ = st.columns([1.4, 1, 3])
-                    if dc1.button("✅ Yes, Delete Everything", key=f"yes_del_{body_key}_{m['id']}", type="primary"):
+                    dc1, dc2, _ = st.columns([1.4, 1, 3.2])
+                    if dc1.button("✅ Yes, Delete", key=f"yes_del_{body_key}_{m['id']}", type="primary"):
                         delete_meeting(conn, m["id"])
                         st.session_state.pop(f"confirm_del_{m['id']}", None)
                         st.session_state.pop(f"preview_{m['id']}", None)
@@ -699,7 +757,7 @@ def render_body_workspace(
                 st.write(m["executive_summary"])
 
                 if alerts:
-                    st.markdown("**⚠️ Watchdog Alerts:**")
+                    st.markdown("**⚠️ Watchdog Alerts**")
                     for a_idx, a in enumerate(alerts):
                         if isinstance(a, str):
                             summary, section, page_num, quote_txt = a, "Item", 1, ""
@@ -713,22 +771,22 @@ def render_body_workspace(
                         quote_line = f"\n\n> *\"{quote_txt}\"*" if quote_txt else ""
 
                         if deep_url:
-                            link_label = f"Jump to {section} (Page {page_num}) ↗"
+                            link_label = f"Jump to {section} (p. {page_num}) ↗"
                             st.warning(f"**[{section} • p. {page_num}]** {summary} — **[{link_label}]({deep_url})**{quote_line}")
                         else:
                             st.warning(f"**[{section} • p. {page_num}]** {summary}{quote_line}")
 
                         qa1, qa2, qa3, _ = st.columns([1.4, 1.5, 1.2, 2.5])
-                        if qa1.button("🎙️ Pre-fill Comment", key=f"ac_com_{body_key}_{m['id']}_{a_idx}"):
+                        if qa1.button("🎙️ Draft Comment", key=f"ac_com_{body_key}_{m['id']}_{a_idx}"):
                             st.session_state["prefill_comment_topic"] = f"{m['body_name']} ({m['meeting_date']}) — {section}: {summary[:90]}"
                             st.session_state["prefill_comment_stance"] = (
                                 f"Regarding {section} (page {page_num} of {m['source_title']}): \"{quote_txt}\". "
                                 f"Requesting full transparency, competitive bidding/justification, and taxpayer accountability before final approval."
                             )
-                            st.session_state["flash_notice"] = "✅ Pre-filled Public Comment! Open **🎙️ Draft Comment** to generate your remarks."
+                            st.session_state["flash_notice"] = "✅ Pre-filled Public Comment! Open **🎙️ Draft Comment** to review and generate remarks."
                             st.rerun()
 
-                        if qa2.button("📬 Pre-fill Open Records", key=f"ac_foia_{body_key}_{m['id']}_{a_idx}"):
+                        if qa2.button("📬 Open Records", key=f"ac_foia_{body_key}_{m['id']}_{a_idx}"):
                             st.session_state["prefill_foia_records"] = (
                                 f"All contracts, invoices, bid tabulations, vendor proposals, budget worksheets, and staff email correspondence "
                                 f"related to {section} ({summary}) referenced on page {page_num} of the {m['meeting_date']} {m['body_name']} document "
@@ -738,49 +796,27 @@ def render_body_workspace(
                             st.rerun()
 
                         if m["local_pdf_path"] and Path(m["local_pdf_path"]).exists():
-                            if qa3.button(f"📖 Open p. {page_num}", key=f"pdf_{body_key}_{m['id']}_{a_idx}"):
+                            if qa3.button(f"📖 Page {page_num}", key=f"pdf_{body_key}_{m['id']}_{a_idx}"):
                                 st.session_state[f"preview_{m['id']}"] = page_num
 
                     preview_page = st.session_state.get(f"preview_{m['id']}")
                     if preview_page and m["local_pdf_path"] and Path(m["local_pdf_path"]).exists():
                         st.markdown(f"**📄 Viewing `{m['source_title']}` — Page {preview_page}:**")
-                        if st.button("✖ Close PDF Preview", key=f"close_pdf_{body_key}_{m['id']}"):
+                        if st.button("✖ Close Preview", key=f"close_pdf_{body_key}_{m['id']}"):
                             del st.session_state[f"preview_{m['id']}"]
                             st.rerun()
                         render_local_pdf_at_page(m["local_pdf_path"], preview_page)
 
+    # --- Repeat-Vendor & Contract-Splitting Radar ---
     st.divider()
-    st.subheader(f"🚨 {section_label} — Repeat-Vendor & Contract-Splitting Radar")
-    df_all_spend = pd.read_sql_query(
-        f"""
-        SELECT s.vendor, s.amount_usd, s.meeting_date, s.body_name, s.purpose
-        FROM spending s
-        LEFT JOIN meetings m ON s.meeting_id = m.id
-        WHERE s.amount_usd > 0 AND ({b_clause})
-        """,
-        conn,
-        params=b_params,
-    )
-    if not df_all_spend.empty:
-        df_all_spend["norm_vendor"] = df_all_spend["vendor"].str.strip().str.upper()
-        rollup_rows = []
-        for _, grp in df_all_spend.groupby("norm_vendor"):
-            payments = len(grp)
-            total_amt = grp["amount_usd"].sum()
-            max_single = grp["amount_usd"].max()
-            display_v = grp["vendor"].iloc[0]
-            dates_str = ", ".join(sorted(set(grp["meeting_date"].astype(str))))
-            is_split_flag = payments >= 2 and max_single < bid_threshold and total_amt >= bid_threshold
-            status_flag = "🔴 POTENTIAL SPLIT (> Threshold)" if is_split_flag else ("🟠 Repeat Vendor" if payments >= 2 else "⚪ Single Item")
-            rollup_rows.append({
-                "Flag": status_flag,
-                "Vendor / Recipient": display_v,
-                "Payments": payments,
-                "Cumulative Total": total_amt,
-                "Largest Single Item": max_single,
-                "Meetings": dates_str,
-            })
+    rad_h1, rad_h2 = st.columns([3.2, 1.4])
+    rad_h1.subheader(f"🚨 {section_label} — Repeat-Vendor & Contract-Splitting Radar")
+    flagged_only = rad_h2.checkbox("Only flagged / repeat vendors", value=False, key=f"flagonly_{body_key}")
+
+    if rollup_rows:
         df_rollup = pd.DataFrame(rollup_rows).sort_values(by=["Payments", "Cumulative Total"], ascending=[False, False])
+        if flagged_only:
+            df_rollup = df_rollup[df_rollup["Payments"] >= 2]
         st.dataframe(
             df_rollup,
             use_container_width=True,
@@ -793,12 +829,13 @@ def render_body_workspace(
     else:
         st.info(f"No {section_label} spending items recorded yet.")
 
+    # --- Spending & Voting Tables ---
     st.divider()
     col_m, col_v = st.columns(2)
 
     with col_m:
         st.subheader(f"💵 {section_label} Spending")
-        vendor_search = st.text_input("Filter by vendor, keyword, or fund", key=f"vsearch_{body_key}")
+        vendor_search = st.text_input("Filter spending by vendor, purpose, or fund", key=f"vsearch_{body_key}")
         query_m = f"""
             SELECT
                 s.meeting_date AS Date,
@@ -829,7 +866,7 @@ def render_body_workspace(
                 lambda r: build_deep_link(r["source_url"], r["Page"], r["Quote"]) or None,
                 axis=1,
             )
-            st.metric(f"Total {section_label} Spending (Filtered)", f"${df_spending['Amount'].sum():,.2f}")
+            st.metric("Filtered Spending Total", f"${df_spending['Amount'].sum():,.2f}")
             display_spending = df_spending[["Date", "Body", "Vendor", "Amount", "Purpose", "Fund", "Page", "Source"]]
             st.dataframe(
                 display_spending,
@@ -846,7 +883,7 @@ def render_body_workspace(
 
     with col_v:
         st.subheader(f"🗳️ {section_label} Votes")
-        vote_search = st.text_input("Filter by official name or motion keyword", key=f"votesearch_{body_key}")
+        vote_search = st.text_input("Filter votes by official name or motion", key=f"votesearch_{body_key}")
         query_v = f"""
             SELECT
                 v.meeting_date AS Date,
@@ -876,7 +913,7 @@ def render_body_workspace(
                 lambda r: build_deep_link(r["source_url"], r["Page"], r["Quote"]) or None,
                 axis=1,
             )
-            st.metric(f"Total {section_label} Votes (Filtered)", len(df_votes))
+            st.metric("Filtered Vote Records", len(df_votes))
             display_votes = df_votes[["Date", "Body", "Official", "Vote", "Motion", "Page", "Source"]]
             st.dataframe(
                 display_votes,
@@ -910,39 +947,44 @@ if not get_setting(conn, "school_url", ""):
 if "show_first_visit_tutorial" not in st.session_state:
     st.session_state["show_first_visit_tutorial"] = True
 
-# --- Sidebar: Town Configuration, Bid Threshold & Backups ---
+# --- Sidebar: Grouped Controls & Backups ---
 with st.sidebar:
-    st.title("🏛️ Town Configuration")
-    api_key = st.text_input(
-        "Gemini API Key",
-        value=os.environ.get("GEMINI_API_KEY", get_setting(conn, "api_key", "")),
-        type="password",
-    )
-    town = st.text_input("Town / City", value=get_setting(conn, "town", DEFAULT_TOWN))
-    state = st.text_input("State", value=get_setting(conn, "state", DEFAULT_STATE))
-    requester_name = st.text_input("Your Name (for FOIA/Comments)", value=get_setting(conn, "requester_name", ""))
-    custodian_email = st.text_input("Public Records / Clerk Email", value=get_setting(conn, "custodian_email", ""))
-    council_url = st.text_input("BMA Minutes URL", value=get_setting(conn, "council_url", DEFAULT_COUNCIL_MINUTES_URL))
-    council_agenda_url = st.text_input("BMA Agendas URL", value=get_setting(conn, "council_agenda_url", DEFAULT_COUNCIL_AGENDA_URL))
-    school_url = st.text_input("School Board (FCS) URL", value=get_setting(conn, "school_url", DEFAULT_SCHOOL_URL))
-    bid_threshold = st.number_input(
-        "Competitive Bid Threshold ($)",
-        min_value=1000,
-        max_value=250000,
-        value=int(get_setting(conn, "bid_threshold", "25000") or 25000),
-        step=5000,
-    )
+    st.title("⚙️ Watchdog Controls")
 
-    with st.expander("Optional: Email (SMTP) Settings"):
-        st.caption("Use a Gmail App Password or SMTP credentials to send approved public records requests directly.")
+    with st.expander("1. AI Key & Resident Info", expanded=True):
+        api_key_input = st.text_input(
+            "Gemini API Key",
+            value=get_setting(conn, "api_key", ""),
+            type="password",
+            help="Leave blank if GEMINI_API_KEY is set in environment or Streamlit Secrets.",
+        )
+        town = st.text_input("Town / City", value=get_setting(conn, "town", DEFAULT_TOWN))
+        state = st.text_input("State", value=get_setting(conn, "state", DEFAULT_STATE))
+        requester_name = st.text_input("Your Name (Comments / FOIA)", value=get_setting(conn, "requester_name", ""))
+        custodian_email = st.text_input("Records Clerk Email", value=get_setting(conn, "custodian_email", ""))
+
+    with st.expander("2. Fayetteville Portals & Bid Rule", expanded=False):
+        council_url = st.text_input("BMA Minutes URL", value=get_setting(conn, "council_url", DEFAULT_COUNCIL_MINUTES_URL))
+        council_agenda_url = st.text_input("BMA Agendas URL", value=get_setting(conn, "council_agenda_url", DEFAULT_COUNCIL_AGENDA_URL))
+        school_url = st.text_input("School Board (FCS) URL", value=get_setting(conn, "school_url", DEFAULT_SCHOOL_URL))
+        bid_threshold = st.number_input(
+            "Competitive Bid Threshold ($)",
+            min_value=1000,
+            max_value=250000,
+            value=int(get_setting(conn, "bid_threshold", "25000") or 25000),
+            step=5000,
+        )
+
+    with st.expander("3. Email (SMTP) Setup", expanded=False):
+        st.caption("Optional: send approved public records emails directly.")
         smtp_host = st.text_input("SMTP Host", value=get_setting(conn, "smtp_host", "smtp.gmail.com"))
         smtp_port = st.text_input("SMTP Port", value=get_setting(conn, "smtp_port", "587"))
         smtp_user = st.text_input("Your Email Address", value=get_setting(conn, "smtp_user", ""))
         smtp_pass = st.text_input("SMTP / App Password", value=get_setting(conn, "smtp_pass", ""), type="password")
 
-    if st.button("💾 Save Town Settings", use_container_width=True):
+    if st.button("💾 Save Settings", type="primary", use_container_width=True):
         for k, v in {
-            "api_key": api_key,
+            "api_key": api_key_input.strip(),
             "town": town,
             "state": state,
             "requester_name": requester_name,
@@ -957,17 +999,18 @@ with st.sidebar:
             "smtp_pass": smtp_pass,
         }.items():
             set_setting(conn, k, v)
-        st.success("Settings saved locally.")
+        st.success("Settings saved.")
 
-    if st.button("🎓 Show First-Time Guide", use_container_width=True):
-        st.session_state["show_first_visit_tutorial"] = True
-        st.rerun()
+    if not st.session_state.get("show_first_visit_tutorial"):
+        if st.button("🎓 Show Quick Guide", use_container_width=True):
+            st.session_state["show_first_visit_tutorial"] = True
+            st.rerun()
 
     st.divider()
-    st.subheader("💽 Backups & CSV Exports")
+    st.subheader("4. Backups & Exports")
     if Path(DB_PATH).exists():
         st.download_button(
-            "⬇️ Backup Full Database (.db)",
+            "⬇️ Backup Database (.db)",
             data=Path(DB_PATH).read_bytes(),
             file_name=f"civic_watchdog_backup_{datetime.now().strftime('%Y%m%d')}.db",
             mime="application/octet-stream",
@@ -976,7 +1019,7 @@ with st.sidebar:
     df_exp_spend = pd.read_sql_query("SELECT * FROM spending ORDER BY meeting_date DESC", conn)
     if not df_exp_spend.empty:
         st.download_button(
-            "⬇️ Export All Spending (.csv)",
+            "⬇️ Export Spending (.csv)",
             data=df_exp_spend.to_csv(index=False).encode("utf-8"),
             file_name=f"{town.lower()}_spending_{datetime.now().strftime('%Y%m%d')}.csv",
             mime="text/csv",
@@ -985,42 +1028,38 @@ with st.sidebar:
     df_exp_votes = pd.read_sql_query("SELECT * FROM votes ORDER BY meeting_date DESC", conn)
     if not df_exp_votes.empty:
         st.download_button(
-            "⬇️ Export All Votes (.csv)",
+            "⬇️ Export Votes (.csv)",
             data=df_exp_votes.to_csv(index=False).encode("utf-8"),
             file_name=f"{town.lower()}_votes_{datetime.now().strftime('%Y%m%d')}.csv",
             mime="text/csv",
             use_container_width=True,
         )
 
-st.title(f"🔍 {town}, {state} — Civic Watchdog")
-st.caption("Scan & Ingest first • Separate BMA & School Board tabs • Auto-analyze batch • Contract-splitting radar • Civic glossary • Human-approved Open Records.")
+api_key = resolve_api_key(conn)
 
-# --- First-Time Visitor Tutorial Card ---
+# --- Clean Header & AI Status Badge ---
+h_left, h_right = st.columns([4.2, 1.3])
+h_left.title(f"🔍 {town}, {state} — Civic Watchdog")
+with h_right:
+    st.write("")
+    if api_key:
+        st.success("✅ AI Analysis Ready")
+    else:
+        st.warning("🔑 Add Gemini API Key in Sidebar")
+
+# --- Compact Dismissible First-Visit Guide ---
 if st.session_state.get("show_first_visit_tutorial"):
     with st.container(border=True):
-        t_head1, t_head2 = st.columns([4.5, 1.3])
-        t_head1.markdown("### 👋 Welcome to Fayetteville Civic Watchdog — Quick 2-Minute Guide")
-        if t_head2.button("✖ Hide Guide", key="dismiss_tutorial_btn", use_container_width=True):
+        g_col1, g_col2 = st.columns([5.2, 1.0])
+        g_col1.markdown(
+            "**Quick Start:** **1)** Add a Gemini API key in the sidebar if needed • "
+            "**2)** Scan Fayetteville portals or upload a PDF below and click **Auto-Analyze All New** • "
+            "**3)** Browse **🏛️ BMA** and **🏫 School Board (FCS)** for briefings, spending radar, and votes • "
+            "**4)** Use **📖 Civic Glossary** for unfamiliar terms or **📬 Open Records Queue** to draft requests."
+        )
+        if g_col2.button("Dismiss", key="dismiss_tutorial_btn", use_container_width=True):
             st.session_state["show_first_visit_tutorial"] = False
             st.rerun()
-
-        g1, g2, g3, g4 = st.columns(4)
-        g1.markdown(
-            "**1. Set Your API Key**\n\n"
-            "Open the sidebar on the left and enter your **Gemini API Key** (unless a shared key is already configured)."
-        )
-        g2.markdown(
-            "**2. Scan & Analyze Packets**\n\n"
-            "Click **🔄 Scan All Fayetteville Portals** (or upload a PDF / paste a direct URL) and hit **⚡ Auto-Analyze All New**."
-        )
-        g3.markdown(
-            "**3. Check BMA, Schools & Terms**\n\n"
-            "Use the **🏛️ BMA** and **🏫 School Board (FCS)** tabs to review briefings, votes, and spending—and check **📖 Civic Glossary** for jargon."
-        )
-        g4.markdown(
-            "**4. Take Action & Back Up**\n\n"
-            "Draft public comments or stage Tennessee Public Records requests with approval controls, and download `.db` / `.csv` backups in the sidebar."
-        )
 
 if st.session_state.get("flash_notice"):
     st.toast(st.session_state["flash_notice"])
@@ -1040,256 +1079,262 @@ tab_ingest, tab_bma, tab_school, tab_comments, tab_foia, tab_ask, tab_glossary =
 # TAB 1: Scan, Batch Auto-Analyze & Upload
 # ==========================================
 with tab_ingest:
-    sync_col1, sync_col2, sync_col3 = st.columns([2.6, 1.3, 1.0])
-    sync_col1.markdown("**⚡ Weekly Check-In:** Scan Fayetteville BMA (Minutes & Agendas) and Fayetteville City Schools portals for new documents.")
-    if sync_col2.button("🔄 Scan All Fayetteville Portals", type="primary", use_container_width=True):
-        combined = []
-        errors = []
-        seen_batch = set()
-        for label, p_url in [
-            ("City BMA Minutes", council_url),
-            ("City BMA Agendas", council_agenda_url),
-            ("City Schools (FCS)", school_url),
-        ]:
-            if p_url and p_url.startswith("http"):
-                try:
-                    for doc in discover_portal_documents(p_url, portal_label=label):
-                        if doc["norm_url"] not in seen_batch:
-                            seen_batch.add(doc["norm_url"])
-                            combined.append(doc)
-                except Exception as exc:
-                    errors.append(f"{label}: {exc}")
-        st.session_state["discovered_links"] = combined
-        if st.session_state.get("auto_analyze_on_scan"):
-            st.session_state["trigger_auto_batch"] = True
-        for err in errors:
-            st.warning(err)
-
-    if sync_col3.button("🧹 Clear List", use_container_width=True):
-        st.session_state.pop("discovered_links", None)
-        st.session_state.pop("trigger_auto_batch", None)
-        st.rerun()
-
-    st.divider()
-    col_upload, col_portal = st.columns(2)
-
-    with col_upload:
-        st.subheader("Upload PDF Packet or Paste Text")
-        uploaded_pdf = st.file_uploader("Drop a BMA or School Board PDF (scanned PDFs work too)", type=["pdf"])
-        force_upload = st.checkbox("Allow re-analyzing even if already in database", key="force_up")
-
-        if uploaded_pdf and st.button("Analyze Uploaded PDF"):
-            if not api_key:
-                st.error("Enter your Gemini API key in the sidebar first.")
-            else:
-                raw_bytes = uploaded_pdf.read()
-                c_hash = compute_hash(raw_bytes)
-                dup = find_existing_meeting(conn, content_hash=c_hash)
-                if dup and not force_upload:
-                    st.warning(
-                        f"⚠️ Duplicate Blocked: This exact file was already analyzed as **{dup['body_name']} ({dup['meeting_date']}) — {dup['source_title']}**. Check 'Allow re-analyzing' above if you really want to run it again."
-                    )
-                else:
-                    with st.spinner("Reading packet, extracting votes & following the money..."):
-                        safe_name = f"{int(datetime.now().timestamp())}_{uploaded_pdf.name}"
-                        saved_path = UPLOAD_DIR / safe_name
-                        saved_path.write_bytes(raw_bytes)
-
-                        pdf_part = types.Part.from_bytes(data=raw_bytes, mime_type="application/pdf")
-                        analysis = analyze_content(api_key, town, state, pdf_part, body_hint=uploaded_pdf.name)
-                        save_analysis(
-                            conn,
-                            uploaded_pdf.name,
-                            analysis,
-                            local_pdf_path=str(saved_path),
-                            content_hash=c_hash,
-                        )
-                        st.success(f"Saved: {analysis.body_name} ({analysis.meeting_date})")
-                        st.rerun()
-
-        pasted_text = st.text_area("Or paste raw agenda / minutes text", height=115)
-        if pasted_text and st.button("Analyze Pasted Text"):
-            if not api_key:
-                st.error("Enter your Gemini API key in the sidebar first.")
-            else:
-                c_hash = compute_hash(pasted_text)
-                dup = find_existing_meeting(conn, content_hash=c_hash)
-                if dup and not force_upload:
-                    st.warning(f"⚠️ Duplicate Blocked: Already saved under **{dup['body_name']} ({dup['meeting_date']})**.")
-                else:
-                    with st.spinner("Analyzing text..."):
-                        analysis = analyze_content(api_key, town, state, pasted_text)
-                        save_analysis(
-                            conn,
-                            f"Manual Paste ({datetime.now().strftime('%Y-%m-%d')})",
-                            analysis,
-                            content_hash=c_hash,
-                        )
-                        st.success(f"Saved: {analysis.body_name} ({analysis.meeting_date})")
-                        st.rerun()
+    col_portal, col_upload = st.columns([1.25, 1.0])
 
     with col_portal:
-        st.subheader("Fetch Single Portal or Direct URL")
-        portal_choices = {}
-        if council_url:
-            portal_choices[f"City BMA Minutes ({council_url})"] = ("City BMA Minutes", council_url)
-        if council_agenda_url:
-            portal_choices[f"City BMA Agendas ({council_agenda_url})"] = ("City BMA Agendas", council_agenda_url)
-        if school_url:
-            portal_choices[f"City Schools ({school_url})"] = ("City Schools (FCS)", school_url)
+        with st.container(border=True):
+            st.subheader("🌐 Portal Scanner & Direct Link")
+            st.caption("Scan Fayetteville's BMA minutes/agendas and School Board portals, or analyze a single URL.")
 
-        picked_label = st.selectbox(
-            "Select configured Fayetteville portal",
-            options=list(portal_choices.keys()) or ["Configure portal URLs in sidebar"],
-        )
-        direct_url = st.text_input("Or paste a direct PDF / Finalsite / Revize URL")
+            scan_b1, scan_b2 = st.columns([2.2, 1.0])
+            run_all_scan = scan_b1.button("🔄 Scan All Fayetteville Portals", type="primary", use_container_width=True)
+            clear_scan = scan_b2.button("Clear", use_container_width=True, disabled=not bool(st.session_state.get("discovered_links")))
 
-        if st.button("Scan Selected Portal / Analyze Direct URL"):
-            try:
-                if direct_url.strip():
-                    target_u = direct_url.strip()
-                    dup_u = find_existing_meeting(conn, source_url=target_u)
-                    if dup_u and not force_upload:
-                        st.warning(f"⚠️ URL already analyzed: **{dup_u['body_name']} ({dup_u['meeting_date']})**.")
-                    else:
-                        part, c_hash, is_pdf, final_url = fetch_and_prepare_url(target_u)
-                        if is_pdf or len(str(part)) > 300:
-                            dup_h = find_existing_meeting(conn, content_hash=c_hash)
-                            if dup_h and not force_upload:
-                                st.warning(f"⚠️ Duplicate file content already analyzed: **{dup_h['body_name']} ({dup_h['meeting_date']})**.")
-                            elif not api_key:
-                                st.error("Enter your Gemini API key in the sidebar first.")
-                            else:
-                                with st.spinner("Downloading & analyzing document..."):
-                                    analysis = analyze_content(api_key, town, state, part, body_hint=final_url)
-                                    save_analysis(conn, final_url.split("/")[-1][:70], analysis, source_url=final_url, content_hash=c_hash)
-                                    st.success(f"Analyzed: {analysis.body_name} ({analysis.meeting_date})")
-                                    st.rerun()
-                elif picked_label in portal_choices:
-                    p_tag, p_url = portal_choices[picked_label]
-                    st.session_state["discovered_links"] = discover_portal_documents(p_url, portal_label=p_tag)
-                    if st.session_state.get("auto_analyze_on_scan"):
-                        st.session_state["trigger_auto_batch"] = True
-            except Exception as e:
-                st.error(f"Could not fetch URL: {e}")
-
-        if st.session_state.get("discovered_links"):
-            hide_done = st.checkbox("Show only 🆕 unanalyzed documents", value=False, key="hide_done_chk")
-            auto_after_scan = st.checkbox(
-                "Auto-analyze all new items immediately on future portal scans",
-                value=st.session_state.get("auto_analyze_on_scan", False),
-                key="auto_scan_chk",
-            )
-            st.session_state["auto_analyze_on_scan"] = auto_after_scan
-
-            saved_rows = conn.execute(
-                "SELECT source_url, source_title, meeting_date, body_name, content_hash FROM meetings"
-            ).fetchall()
-
-            analyzed_urls = {normalize_url(r["source_url"]) for r in saved_rows if r["source_url"]}
-            analyzed_titles = {normalize_label(r["source_title"]) for r in saved_rows if r["source_title"]}
-            analyzed_hashes = {r["content_hash"] for r in saved_rows if r["content_hash"]}
-            analyzed_date_body_pairs = {
-                (normalize_label(r["meeting_date"]), normalize_label(r["body_name"]))
-                for r in saved_rows if r["meeting_date"] and r["body_name"]
-            }
-
-            def is_already_analyzed(item: dict) -> bool:
-                if item.get("norm_url") and item["norm_url"] in analyzed_urls:
-                    return True
-                norm_title = normalize_label(item.get("title") or "")
-                if norm_title and len(norm_title) > 8 and norm_title in analyzed_titles:
-                    return True
-                if item.get("content_hash") and item["content_hash"] in analyzed_hashes:
-                    return True
-                hint = normalize_label(item.get("date_hint") or "")
-                portal_l = normalize_label(item.get("portal") or "")
-                if hint:
-                    for saved_date, saved_body in analyzed_date_body_pairs:
-                        if hint in saved_date and (
-                            ("bma" in portal_l and ("mayor" in saved_body or "alderman" in saved_body or "bma" in saved_body))
-                            or ("school" in portal_l and ("school" in saved_body or "board of education" in saved_body))
-                        ):
-                            return True
-                return False
-
-            new_items = [
-                item for item in st.session_state["discovered_links"]
-                if not is_already_analyzed(item)
-            ]
-
-            act_col1, act_col2 = st.columns([2, 1.3])
-            act_col1.caption(f"Found {len(st.session_state['discovered_links'])} total • **{len(new_items)} unanalyzed**")
-            run_batch = act_col2.button(
-                f"⚡ Auto-Analyze All New ({len(new_items)})",
-                type="primary",
-                disabled=(len(new_items) == 0),
-                use_container_width=True,
-                key="btn_batch_new",
-            )
-
-            trigger_batch = run_batch or st.session_state.pop("trigger_auto_batch", False)
-            if trigger_batch and new_items:
-                if not api_key:
-                    st.error("Enter your Gemini API key in the sidebar first.")
-                else:
-                    prog = st.progress(0.0, text="Starting batch analysis...")
-                    status_box = st.empty()
-                    analyzed_count = 0
-                    skipped_count = 0
-
-                    for i, item in enumerate(new_items):
-                        pct = (i + 1) / len(new_items)
-                        prog.progress(pct, text=f"Analyzing {i + 1} of {len(new_items)}: {item['title'][:55]}...")
-                        status_box.info(f"Fetching **[{item['portal']}]** {item['title']}...")
+            if run_all_scan:
+                combined = []
+                errors = []
+                seen_batch = set()
+                for label, p_url in [
+                    ("City BMA Minutes", council_url),
+                    ("City BMA Agendas", council_agenda_url),
+                    ("City Schools (FCS)", school_url),
+                ]:
+                    if p_url and p_url.startswith("http"):
                         try:
-                            part, c_hash, _, final_u = fetch_and_prepare_url(item["url"])
-                            dup_h = find_existing_meeting(conn, content_hash=c_hash, source_url=final_u)
-                            if dup_h and not force_upload:
-                                skipped_count += 1
-                                status_box.warning(f"Skipped duplicate: {item['title'][:60]}")
-                            else:
-                                analysis = analyze_content(api_key, town, state, part, body_hint=f"{item['portal']} ({item['url']})")
-                                save_analysis(conn, item["title"], analysis, source_url=final_u, content_hash=c_hash)
-                                analyzed_count += 1
-                                status_box.success(f"Saved: {analysis.body_name} ({analysis.meeting_date}) — {item['title'][:50]}")
+                            for doc in discover_portal_documents(p_url, portal_label=label):
+                                if doc["norm_url"] not in seen_batch:
+                                    seen_batch.add(doc["norm_url"])
+                                    combined.append(doc)
                         except Exception as exc:
-                            skipped_count += 1
-                            status_box.error(f"Error on '{item['title'][:45]}': {exc}")
+                            errors.append(f"{label}: {exc}")
+                st.session_state["discovered_links"] = combined
+                if st.session_state.get("auto_analyze_on_scan"):
+                    st.session_state["trigger_auto_batch"] = True
+                for err in errors:
+                    st.warning(err)
 
-                        if i < len(new_items) - 1:
-                            time.sleep(1.5)
+            if clear_scan:
+                st.session_state.pop("discovered_links", None)
+                st.session_state.pop("trigger_auto_batch", None)
+                st.rerun()
 
-                    prog.progress(1.0, text="Batch complete!")
-                    st.success(f"Done: {analyzed_count} newly analyzed, {skipped_count} skipped/errored.")
-                    st.rerun()
+            portal_choices = {}
+            if council_url:
+                portal_choices[f"City BMA Minutes ({council_url})"] = ("City BMA Minutes", council_url)
+            if council_agenda_url:
+                portal_choices[f"City BMA Agendas ({council_agenda_url})"] = ("City BMA Agendas", council_agenda_url)
+            if school_url:
+                portal_choices[f"City Schools ({school_url})"] = ("City Schools (FCS)", school_url)
 
-            links_to_show = [
-                item for item in st.session_state["discovered_links"]
-                if not (hide_done and is_already_analyzed(item))
-            ]
-            st.write(f"**Discovered Documents ({len(links_to_show)} shown):**")
-            with st.container(height=320):
-                for idx, item in enumerate(links_to_show):
-                    already = is_already_analyzed(item)
-                    status_tag = "✅ Analyzed" if already else "🆕 NEW"
-                    date_note = f" *(posted {item['date_hint']})*" if item.get("date_hint") else ""
-                    c1, c2 = st.columns([4.2, 1.2])
-                    c1.markdown(f"`{status_tag}` **[{item['portal']}]** [{item['title']}]({item['url']}){date_note}")
-                    if c2.button("Re-run" if already else "Analyze", key=f"dl_{idx}", disabled=(already and not force_upload)):
-                        if not api_key:
-                            st.error("Enter your Gemini API key in the sidebar first.")
+            picked_label = st.selectbox(
+                "Or scan a single portal",
+                options=list(portal_choices.keys()) or ["Configure portal URLs in sidebar"],
+            )
+            direct_url = st.text_input("Or paste a direct PDF / Finalsite / Revize URL")
+
+            if st.button("Fetch Selected Portal / URL"):
+                try:
+                    if direct_url.strip():
+                        target_u = direct_url.strip()
+                        dup_u = find_existing_meeting(conn, source_url=target_u)
+                        if dup_u and not st.session_state.get("force_up", False):
+                            st.warning(f"⚠️ Already analyzed: **{dup_u['body_name']} ({dup_u['meeting_date']})**.")
                         else:
-                            with st.spinner(f"Downloading & analyzing {item['title']}..."):
+                            part, c_hash, is_pdf, final_url = fetch_and_prepare_url(target_u)
+                            if is_pdf or len(str(part)) > 300:
+                                dup_h = find_existing_meeting(conn, content_hash=c_hash)
+                                if dup_h and not st.session_state.get("force_up", False):
+                                    st.warning(f"⚠️ Duplicate file already saved: **{dup_h['body_name']} ({dup_h['meeting_date']})**.")
+                                elif not api_key:
+                                    st.error("Enter a Gemini API key in the sidebar first.")
+                                else:
+                                    with st.spinner("Downloading & analyzing document..."):
+                                        analysis = analyze_content(api_key, town, state, part, body_hint=final_url)
+                                        save_analysis(conn, final_url.split("/")[-1][:70], analysis, source_url=final_url, content_hash=c_hash)
+                                        st.success(f"Saved: {analysis.body_name} ({analysis.meeting_date})")
+                                        st.rerun()
+                    elif picked_label in portal_choices:
+                        p_tag, p_url = portal_choices[picked_label]
+                        st.session_state["discovered_links"] = discover_portal_documents(p_url, portal_label=p_tag)
+                        if st.session_state.get("auto_analyze_on_scan"):
+                            st.session_state["trigger_auto_batch"] = True
+                except Exception as e:
+                    st.error(f"Could not fetch URL: {e}")
+
+            if st.session_state.get("discovered_links"):
+                st.divider()
+                opt_c1, opt_c2 = st.columns(2)
+                hide_done = opt_c1.checkbox("Show only 🆕 new", value=False, key="hide_done_chk")
+                auto_after_scan = opt_c2.checkbox(
+                    "Auto-run on future scans",
+                    value=st.session_state.get("auto_analyze_on_scan", False),
+                    key="auto_scan_chk",
+                )
+                st.session_state["auto_analyze_on_scan"] = auto_after_scan
+
+                saved_rows = conn.execute(
+                    "SELECT source_url, source_title, meeting_date, body_name, content_hash FROM meetings"
+                ).fetchall()
+
+                analyzed_urls = {normalize_url(r["source_url"]) for r in saved_rows if r["source_url"]}
+                analyzed_titles = {normalize_label(r["source_title"]) for r in saved_rows if r["source_title"]}
+                analyzed_hashes = {r["content_hash"] for r in saved_rows if r["content_hash"]}
+                analyzed_date_body_pairs = {
+                    (normalize_label(r["meeting_date"]), normalize_label(r["body_name"]))
+                    for r in saved_rows if r["meeting_date"] and r["body_name"]
+                }
+
+                def is_already_analyzed(item: dict) -> bool:
+                    if item.get("norm_url") and item["norm_url"] in analyzed_urls:
+                        return True
+                    norm_title = normalize_label(item.get("title") or "")
+                    if norm_title and len(norm_title) > 8 and norm_title in analyzed_titles:
+                        return True
+                    if item.get("content_hash") and item["content_hash"] in analyzed_hashes:
+                        return True
+                    hint = normalize_label(item.get("date_hint") or "")
+                    portal_l = normalize_label(item.get("portal") or "")
+                    if hint:
+                        for saved_date, saved_body in analyzed_date_body_pairs:
+                            if hint in saved_date and (
+                                ("bma" in portal_l and ("mayor" in saved_body or "alderman" in saved_body or "bma" in saved_body))
+                                or ("school" in portal_l and ("school" in saved_body or "board of education" in saved_body))
+                            ):
+                                return True
+                    return False
+
+                new_items = [
+                    item for item in st.session_state["discovered_links"]
+                    if not is_already_analyzed(item)
+                ]
+
+                act_col1, act_col2 = st.columns([2.0, 1.4])
+                act_col1.caption(f"{len(st.session_state['discovered_links'])} found • **{len(new_items)} unanalyzed**")
+                run_batch = act_col2.button(
+                    f"⚡ Auto-Analyze ({len(new_items)})",
+                    type="primary",
+                    disabled=(len(new_items) == 0),
+                    use_container_width=True,
+                    key="btn_batch_new",
+                )
+
+                trigger_batch = run_batch or st.session_state.pop("trigger_auto_batch", False)
+                if trigger_batch and new_items:
+                    if not api_key:
+                        st.error("Enter a Gemini API key in the sidebar first.")
+                    else:
+                        prog = st.progress(0.0, text="Starting batch analysis...")
+                        status_box = st.empty()
+                        analyzed_count = 0
+                        skipped_count = 0
+                        allow_re = st.session_state.get("force_up", False)
+
+                        for i, item in enumerate(new_items):
+                            pct = (i + 1) / len(new_items)
+                            prog.progress(pct, text=f"Step {i + 1} of {len(new_items)}: {item['title'][:50]}...")
+                            status_box.info(f"Reading **[{item['portal']}]** {item['title']}...")
+                            try:
                                 part, c_hash, _, final_u = fetch_and_prepare_url(item["url"])
                                 dup_h = find_existing_meeting(conn, content_hash=c_hash, source_url=final_u)
-                                if dup_h and not force_upload:
-                                    st.warning(f"Exact file already saved as {dup_h['body_name']} ({dup_h['meeting_date']}).")
+                                if dup_h and not allow_re:
+                                    skipped_count += 1
                                 else:
                                     analysis = analyze_content(api_key, town, state, part, body_hint=f"{item['portal']} ({item['url']})")
                                     save_analysis(conn, item["title"], analysis, source_url=final_u, content_hash=c_hash)
-                                    st.success(f"Saved {analysis.body_name} ({analysis.meeting_date})")
-                                    st.rerun()
+                                    analyzed_count += 1
+                            except Exception as exc:
+                                skipped_count += 1
+                                status_box.error(f"Skipped '{item['title'][:40]}': {exc}")
+
+                            if i < len(new_items) - 1:
+                                time.sleep(1.5)
+
+                        prog.progress(1.0, text="Batch complete")
+                        status_box.success(f"Batch complete: **{analyzed_count}** analyzed, **{skipped_count}** skipped.")
+                        st.rerun()
+
+                links_to_show = [
+                    item for item in st.session_state["discovered_links"]
+                    if not (hide_done and is_already_analyzed(item))
+                ]
+                with st.container(height=290):
+                    for idx, item in enumerate(links_to_show):
+                        already = is_already_analyzed(item)
+                        status_tag = "✅ Analyzed" if already else "🆕 NEW"
+                        date_note = f" *({item['date_hint']})*" if item.get("date_hint") else ""
+                        c1, c2 = st.columns([4.2, 1.2])
+                        c1.markdown(f"`{status_tag}` **[{item['portal']}]** [{item['title']}]({item['url']}){date_note}")
+                        if c2.button("Re-run" if already else "Analyze", key=f"dl_{idx}", disabled=(already and not st.session_state.get("force_up", False))):
+                            if not api_key:
+                                st.error("Enter a Gemini API key in the sidebar first.")
+                            else:
+                                with st.spinner(f"Analyzing {item['title']}..."):
+                                    part, c_hash, _, final_u = fetch_and_prepare_url(item["url"])
+                                    dup_h = find_existing_meeting(conn, content_hash=c_hash, source_url=final_u)
+                                    if dup_h and not st.session_state.get("force_up", False):
+                                        st.warning(f"Already saved as {dup_h['body_name']} ({dup_h['meeting_date']}).")
+                                    else:
+                                        analysis = analyze_content(api_key, town, state, part, body_hint=f"{item['portal']} ({item['url']})")
+                                        save_analysis(conn, item["title"], analysis, source_url=final_u, content_hash=c_hash)
+                                        st.success(f"Saved {analysis.body_name} ({analysis.meeting_date})")
+                                        st.rerun()
+
+    with col_upload:
+        with st.container(border=True):
+            st.subheader("📤 Upload PDF or Paste Text")
+            st.caption("Analyze a local agenda/minutes PDF or paste text directly.")
+            uploaded_pdf = st.file_uploader("Upload PDF packet", type=["pdf"])
+            force_upload = st.checkbox("Allow re-analyzing duplicates", value=False, key="force_up")
+
+            if uploaded_pdf and st.button("Analyze Uploaded PDF", type="primary"):
+                if not api_key:
+                    st.error("Enter a Gemini API key in the sidebar first.")
+                else:
+                    raw_bytes = uploaded_pdf.read()
+                    c_hash = compute_hash(raw_bytes)
+                    dup = find_existing_meeting(conn, content_hash=c_hash)
+                    if dup and not force_upload:
+                        st.warning(
+                            f"⚠️ Duplicate blocked: Already analyzed as **{dup['body_name']} ({dup['meeting_date']})**."
+                        )
+                    else:
+                        with st.spinner("Reading packet, extracting votes & tracking spending..."):
+                            safe_name = f"{int(datetime.now().timestamp())}_{uploaded_pdf.name}"
+                            saved_path = UPLOAD_DIR / safe_name
+                            saved_path.write_bytes(raw_bytes)
+
+                            pdf_part = types.Part.from_bytes(data=raw_bytes, mime_type="application/pdf")
+                            analysis = analyze_content(api_key, town, state, pdf_part, body_hint=uploaded_pdf.name)
+                            save_analysis(
+                                conn,
+                                uploaded_pdf.name,
+                                analysis,
+                                local_pdf_path=str(saved_path),
+                                content_hash=c_hash,
+                            )
+                            st.success(f"Saved: {analysis.body_name} ({analysis.meeting_date})")
+                            st.rerun()
+
+            pasted_text = st.text_area("Or paste agenda / minutes text", height=120, placeholder="Paste text from a packet or minutes page...")
+            if pasted_text and st.button("Analyze Pasted Text"):
+                if not api_key:
+                    st.error("Enter a Gemini API key in the sidebar first.")
+                else:
+                    c_hash = compute_hash(pasted_text)
+                    dup = find_existing_meeting(conn, content_hash=c_hash)
+                    if dup and not force_upload:
+                        st.warning(f"⚠️ Duplicate blocked: Already saved under **{dup['body_name']} ({dup['meeting_date']})**.")
+                    else:
+                        with st.spinner("Analyzing text..."):
+                            analysis = analyze_content(api_key, town, state, pasted_text)
+                            save_analysis(
+                                conn,
+                                f"Manual Paste ({datetime.now().strftime('%Y-%m-%d')})",
+                                analysis,
+                                content_hash=c_hash,
+                            )
+                            st.success(f"Saved: {analysis.body_name} ({analysis.meeting_date})")
+                            st.rerun()
 
     st.divider()
     render_body_workspace(
@@ -1301,6 +1346,7 @@ with tab_ingest:
         section_label="All Bodies Combined",
         bid_threshold=int(bid_threshold),
         force_upload=st.session_state.get("force_up", False),
+        archive_expanded_default=False,
     )
 
 # ==========================================
@@ -1316,6 +1362,7 @@ with tab_bma:
         section_label="Board of Mayor & Aldermen",
         bid_threshold=int(bid_threshold),
         force_upload=st.session_state.get("force_up", False),
+        archive_expanded_default=True,
     )
 
 # ==========================================
@@ -1331,6 +1378,7 @@ with tab_school:
         section_label="School Board (FCS)",
         bid_threshold=int(bid_threshold),
         force_upload=st.session_state.get("force_up", False),
+        archive_expanded_default=True,
     )
 
 # ==========================================
@@ -1338,22 +1386,22 @@ with tab_school:
 # ==========================================
 with tab_comments:
     st.subheader("🎙️ Draft a Fact-Backed Public Comment")
-    st.caption("Tip: Fayetteville City Schools public comment periods are capped at 15 minutes total, so crisp 2–3 minute remarks hit hardest.")
+    st.caption("Fayetteville City Schools public comment periods are capped at 15 minutes total—concise 2-minute remarks work best.")
     c_topic = st.text_input(
         "Agenda Item or Issue",
         value=st.session_state.get("prefill_comment_topic", ""),
-        placeholder="e.g., Proposed consulting contract / Budget amendment",
+        placeholder="e.g., Proposed consulting contract or budget amendment",
     )
     c_stance = st.text_area(
-        "Your Position & Context",
+        "Your Position & Questions",
         value=st.session_state.get("prefill_comment_stance", ""),
-        placeholder="e.g., Oppose approving without competitive bids; ask how this impacts classroom funding.",
+        placeholder="e.g., Ask whether competitive bids were sought and how this affects classrooms or taxpayers.",
     )
     c_minutes = st.slider("Speaking Time Limit (minutes)", 1, 5, 2)
 
     if st.button("Draft Spoken Comment", type="primary"):
         if not api_key or not c_topic:
-            st.error("Provide your Gemini API key and a topic.")
+            st.error("Provide a Gemini API key and an agenda item or issue.")
         else:
             votes_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, official_name, motion_summary, vote FROM votes ORDER BY meeting_date DESC LIMIT 50").fetchall()]
             spend_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, vendor, amount_usd, purpose FROM spending ORDER BY meeting_date DESC LIMIT 50").fetchall()]
@@ -1374,7 +1422,7 @@ with tab_comments:
                 st.session_state["draft_comment"] = res.text
 
     if st.session_state.get("draft_comment"):
-        st.text_area("Review & Edit Your Remarks (Nothing goes out without your eyes)", value=st.session_state["draft_comment"], height=280)
+        st.text_area("Review & Edit Your Remarks", value=st.session_state["draft_comment"], height=280)
 
 # ==========================================
 # TAB 5: Open Records (TPRA / FOIA) Queue
@@ -1383,76 +1431,77 @@ with tab_foia:
     col_draft, col_queue = st.columns([1, 1.3])
 
     with col_draft:
-        st.subheader("📝 Stage a Tennessee Public Records Request")
-        foia_to = st.text_input("Records Custodian Email", value=custodian_email)
-        foia_records = st.text_area(
-            "What exact records do you want?",
-            value=st.session_state.get("prefill_foia_records", ""),
-            height=150,
-            placeholder="e.g., All invoices, bid scoring sheets, and email correspondence regarding...",
-        )
-        followup_days = st.number_input(
-            "Statutory follow-up reminder (business/calendar days)",
-            min_value=1,
-            max_value=30,
-            value=7,
-        )
+        with st.container(border=True):
+            st.subheader("📝 Stage a Public Records Request")
+            foia_to = st.text_input("Records Custodian Email", value=custodian_email)
+            foia_records = st.text_area(
+                "Records Requested",
+                value=st.session_state.get("prefill_foia_records", ""),
+                height=150,
+                placeholder="e.g., Invoices, contracts, bid documents, or emails related to...",
+            )
+            followup_days = st.number_input(
+                "Follow-up reminder (days)",
+                min_value=1,
+                max_value=30,
+                value=7,
+            )
 
-        if st.button("Generate & Stage in Approval Queue", type="primary"):
-            if not api_key or not foia_records:
-                st.error("Provide your Gemini API key and describe the records requested.")
-            else:
-                tpra_note = (
-                    "Cite the Tennessee Public Records Act (T.C.A. § 10-7-503 et seq.), including the 7-business-day response requirement under T.C.A. § 10-7-503(a)(2)(B), and note that the requester is a Tennessee citizen."
-                    if state.strip().lower() in ("tennessee", "tn")
-                    else f"Cite {state}'s specific open records / public records statute accurately."
-                )
-                prompt = f"""
-                Draft a formal public records request for {town}, {state}.
-                {tpra_note}
-                Requester Name: {requester_name or '[Your Name], Tennessee Citizen'}
-                Records Requested: {foia_records}
-                Specify preference for electronic delivery (PDF/CSV via email) to avoid copying charges under the state Schedule of Reasonable Charges, and request advance itemized notice if any labor/copying fees exceed $25.
-                Return ONLY the plain-text email body.
-                """
-                with st.spinner("Drafting statutory public records request..."):
-                    body = run_gemini_text(api_key=api_key, contents=prompt).text
-                    due = (datetime.now() + timedelta(days=int(followup_days))).strftime("%Y-%m-%d")
-                    conn.execute(
-                        """INSERT INTO outbound_queue (action_type, recipient_email, subject, body, status, followup_due_date, created_at)
-                           VALUES (?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?)""",
-                        ("FOIA_INITIAL", foia_to, f"Public Records Request — {foia_records[:45]}", body, due, datetime.now().isoformat()),
+            if st.button("Generate & Stage Draft", type="primary", use_container_width=True):
+                if not api_key or not foia_records:
+                    st.error("Provide a Gemini API key and describe the records requested.")
+                else:
+                    tpra_note = (
+                        "Cite the Tennessee Public Records Act (T.C.A. § 10-7-503 et seq.), including the 7-business-day response requirement under T.C.A. § 10-7-503(a)(2)(B), and note that the requester is a Tennessee citizen."
+                        if state.strip().lower() in ("tennessee", "tn")
+                        else f"Cite {state}'s specific open records / public records statute accurately."
                     )
-                    conn.commit()
-                    st.session_state.pop("prefill_foia_records", None)
-                    st.success("Staged in Approval Queue. Review on the right before sending.")
-                    st.rerun()
+                    prompt = f"""
+                    Draft a formal public records request for {town}, {state}.
+                    {tpra_note}
+                    Requester Name: {requester_name or '[Your Name], Tennessee Citizen'}
+                    Records Requested: {foia_records}
+                    Specify preference for electronic delivery (PDF/CSV via email) to avoid copying charges under the state Schedule of Reasonable Charges, and request advance itemized notice if any labor/copying fees exceed $25.
+                    Return ONLY the plain-text email body.
+                    """
+                    with st.spinner("Drafting public records request..."):
+                        body = run_gemini_text(api_key=api_key, contents=prompt).text
+                        due = (datetime.now() + timedelta(days=int(followup_days))).strftime("%Y-%m-%d")
+                        conn.execute(
+                            """INSERT INTO outbound_queue (action_type, recipient_email, subject, body, status, followup_due_date, created_at)
+                               VALUES (?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?)""",
+                            ("FOIA_INITIAL", foia_to, f"Public Records Request — {foia_records[:45]}", body, due, datetime.now().isoformat()),
+                        )
+                        conn.commit()
+                        st.session_state.pop("prefill_foia_records", None)
+                        st.success("Staged in Approval Queue.")
+                        st.rerun()
 
     with col_queue:
-        st.subheader("🔒 Outbound Approval Queue & Tracker")
+        st.subheader("🔒 Approval Queue & Tracker")
         items = conn.execute("SELECT * FROM outbound_queue ORDER BY id DESC").fetchall()
         if not items:
-            st.info("Queue is empty. Drafted requests sit here locked until you inspect and approve them.")
+            st.info("No drafts staged yet. Nothing is sent without your explicit approval.")
 
         today_str = datetime.now().strftime("%Y-%m-%d")
         for item in items:
             is_overdue = item["status"] == "SENT" and item["followup_due_date"] <= today_str
             badge = (
-                "🟡 PENDING YOUR APPROVAL"
+                "🟡 PENDING APPROVAL"
                 if item["status"] == "PENDING_APPROVAL"
-                else ("🔴 7-DAY RESPONSE DUE" if is_overdue else "🟢 SENT (Awaiting Custodian)")
+                else ("🔴 FOLLOW-UP DUE" if is_overdue else "🟢 SENT")
                 if item["status"] == "SENT"
-                else "✅ CLOSED / RECEIVED"
+                else "✅ CLOSED"
             )
             with st.expander(f"#{item['id']} | {badge} — {item['subject']}", expanded=(item["status"] == "PENDING_APPROVAL" or is_overdue)):
                 if item["status"] == "PENDING_APPROVAL":
                     ed_to = st.text_input("To", value=item["recipient_email"], key=f"to_{item['id']}")
                     ed_subj = st.text_input("Subject", value=item["subject"], key=f"sub_{item['id']}")
-                    ed_body = st.text_area("Email Body (Edit freely before approving)", value=item["body"], height=240, key=f"body_{item['id']}")
-                    confirm = st.checkbox("I have reviewed every word and authorize sending this email.", key=f"chk_{item['id']}")
+                    ed_body = st.text_area("Email Body", value=item["body"], height=230, key=f"body_{item['id']}")
+                    confirm = st.checkbox("I have reviewed this text and authorize sending.", key=f"chk_{item['id']}")
 
                     b1, b2, b3 = st.columns(3)
-                    if b1.button("🚀 Approve & Send via SMTP", key=f"send_{item['id']}", disabled=not confirm):
+                    if b1.button("🚀 Send via SMTP", key=f"send_{item['id']}", disabled=not confirm):
                         try:
                             send_smtp_email(conn, ed_to, ed_subj, ed_body)
                             conn.execute(
@@ -1460,12 +1509,12 @@ with tab_foia:
                                 (ed_to, ed_subj, ed_body, datetime.now().isoformat(), item["id"]),
                             )
                             conn.commit()
-                            st.success("Sent! Statutory follow-up timer active.")
+                            st.success("Sent.")
                             st.rerun()
                         except Exception as e:
                             st.error(str(e))
 
-                    if b2.button("✔️ Mark Sent Manually", key=f"man_{item['id']}", disabled=not confirm):
+                    if b2.button("✔️ Mark Sent", key=f"man_{item['id']}", disabled=not confirm):
                         conn.execute(
                             "UPDATE outbound_queue SET recipient_email=?, subject=?, body=?, status='SENT', sent_at=? WHERE id=?",
                             (ed_to, ed_subj, ed_body, datetime.now().isoformat(), item["id"]),
@@ -1473,15 +1522,15 @@ with tab_foia:
                         conn.commit()
                         st.rerun()
 
-                    if b3.button("🗑️ Discard Draft", key=f"del_{item['id']}"):
+                    if b3.button("🗑️ Discard", key=f"del_{item['id']}"):
                         conn.execute("DELETE FROM outbound_queue WHERE id=?", (item["id"],))
                         conn.commit()
                         st.rerun()
                 else:
-                    st.caption(f"To: {item['recipient_email']} | Sent: {item['sent_at'][:10] if item['sent_at'] else 'N/A'} | Follow-up Date: {item['followup_due_date']}")
+                    st.caption(f"To: {item['recipient_email']} • Sent: {item['sent_at'][:10] if item['sent_at'] else 'N/A'} • Follow-up: {item['followup_due_date']}")
                     st.code(item["body"], language=None)
                     f1, f2 = st.columns(2)
-                    if item["status"] == "SENT" and f1.button("📨 Stage Statutory Follow-Up", key=f"fu_{item['id']}"):
+                    if item["status"] == "SENT" and f1.button("📨 Stage Follow-Up", key=f"fu_{item['id']}"):
                         fu_prompt = f"""
                         Draft a polite, firm statutory follow-up email for an open public records request in {town}, {state} originally sent on {item['sent_at'][:10]}.
                         Original Subject: {item['subject']}
@@ -1499,7 +1548,7 @@ with tab_foia:
                         conn.commit()
                         st.rerun()
 
-                    if item["status"] == "SENT" and f2.button("✅ Records Received (Close)", key=f"cls_{item['id']}"):
+                    if item["status"] == "SENT" and f2.button("✅ Close (Received)", key=f"cls_{item['id']}"):
                         conn.execute("UPDATE outbound_queue SET status='CLOSED' WHERE id=?", (item["id"],))
                         conn.commit()
                         st.rerun()
@@ -1509,22 +1558,31 @@ with tab_foia:
 # ==========================================
 with tab_ask:
     st.subheader(f"🔎 Ask the {town} Record")
-    st.caption("Ask plain-English questions across every analyzed BMA and School Board meeting, spending line-item, and recorded vote stored in your local database.")
+    st.caption("Ask plain-English questions across analyzed BMA and School Board briefings, spending items, and votes.")
+
+    s_q1, s_q2, s_q3 = st.columns(3)
+    if s_q1.button("💡 Biggest spending items", use_container_width=True):
+        st.session_state["ask_q_input"] = "What are the largest spending items in the record so far, and for what purpose?"
+    if s_q2.button("💡 Any red-flag alerts?", use_container_width=True):
+        st.session_state["ask_q_input"] = "Summarize all watchdog alerts and potential red flags across recent meetings."
+    if s_q3.button("💡 Recent recorded votes", use_container_width=True):
+        st.session_state["ask_q_input"] = "List recent recorded votes by official and how they voted."
 
     question = st.text_input(
         "Your Question",
-        placeholder="e.g., Which vendors received the most money across BMA and School Board meetings? / How has Alderman Small voted on budget amendments?",
+        value=st.session_state.get("ask_q_input", ""),
+        placeholder="Ask anything about local spending, votes, zoning, contracts, or grants...",
     )
-    if st.button("Search & Answer from Local Archive", type="primary"):
-        if not api_key or not question:
-            st.error("Enter your Gemini API key and a question.")
+    if st.button("Search Local Archive", type="primary"):
+        if not api_key or not question.strip():
+            st.error("Enter a Gemini API key and a question.")
         else:
             m_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, source_title, source_url, executive_summary, alerts_json FROM meetings ORDER BY meeting_date DESC LIMIT 40").fetchall()]
             s_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, vendor, amount_usd, purpose, funding_source, page_number FROM spending ORDER BY meeting_date DESC LIMIT 200").fetchall()]
             v_ctx = [dict(r) for r in conn.execute("SELECT meeting_date, body_name, official_name, motion_summary, vote, page_number FROM votes ORDER BY meeting_date DESC LIMIT 250").fetchall()]
 
             if not m_ctx:
-                st.warning("Your local archive is empty. Analyze a few meetings in **🗂️ Scan & Ingest All** first!")
+                st.warning("No meetings in the database yet. Scan or upload a packet in **🗂️ Scan & Ingest All** first.")
             else:
                 q_prompt = f"""
                 Answer the user's question strictly using ONLY the local {town}, {state} municipal archive provided below.
@@ -1537,7 +1595,7 @@ with tab_ask:
                 Spending Archive: {json.dumps(s_ctx)}
                 Votes Archive: {json.dumps(v_ctx)}
                 """
-                with st.spinner("Searching local meetings, spending, and voting history..."):
+                with st.spinner("Searching local archive..."):
                     ans = run_gemini_text(api_key=api_key, contents=q_prompt)
                     st.session_state["ask_record_answer"] = ans.text
 
@@ -1549,9 +1607,9 @@ with tab_ask:
 # ==========================================
 with tab_glossary:
     st.subheader("📖 Civic, Budget & Zoning Glossary")
-    st.caption("Plain-English explanations of common terms that show up in municipal minutes, school board packets, zoning notices, and budget sheets.")
+    st.caption("Plain-English definitions for common terms in city and school board packets.")
 
-    g_search = st.text_input("Filter built-in glossary terms", placeholder="Type 'grant', 'zoning', 'bond', 'sole-source', 'ordinance'...")
+    g_search = st.text_input("Filter glossary", placeholder="Filter by 'grant', 'zoning', 'bond', 'sole-source', 'ordinance'...")
     g_q = g_search.strip().lower()
     matching_terms = [
         (term, desc)
@@ -1562,17 +1620,23 @@ with tab_glossary:
         st.markdown(f"**{term}** — {desc}")
 
     st.divider()
-    st.subheader("🤖 Ask Gemini to Explain an Unfamiliar Term or Code")
+    st.subheader("🤖 Explain Any Unfamiliar Term or Code")
+    ex1, ex2 = st.columns(2)
+    if ex1.button("Example: 'Zoning variance vs. rezoning'", use_container_width=True):
+        st.session_state["glossary_custom_term"] = "Zoning variance vs. rezoning"
+    if ex2.button("Example: 'Sole-source contract'", use_container_width=True):
+        st.session_state["glossary_custom_term"] = "Sole-source contract"
+
     custom_term = st.text_input(
-        "Term, zoning code, program name, or legal phrase",
-        placeholder="e.g., What does 'C-2 General Commercial' or 'ESSA Title II' mean in a local board packet?",
-        key="glossary_custom_term",
+        "Term, zoning code, or phrase",
+        value=st.session_state.get("glossary_custom_term", ""),
+        placeholder="e.g., R-2 zoning, Title I, enterprise fund, easement...",
     )
-    if st.button("Explain This Term", type="primary", key="glossary_explain_btn"):
+    if st.button("Explain Term", type="primary", key="glossary_explain_btn"):
         if not custom_term.strip():
             st.warning("Enter a term or phrase above.")
         elif not api_key:
-            st.error("Enter your Gemini API key in the sidebar first.")
+            st.error("Enter a Gemini API key in the sidebar first.")
         else:
             with st.spinner("Generating plain-English explanation..."):
                 exp_res = run_gemini_text(
