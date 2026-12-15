@@ -5,3 +5,10 @@ civic_watchdog.db
 saved_packets/
 .streamlit/secrets.toml
 .DS_Store
+
+# Civic Watchdog local database, backups & downloaded packets
+civic_watchdog.db
+civic_watchdog.db-wal
+civic_watchdog.db-shm
+*.db.bak_*
+saved_packets/
