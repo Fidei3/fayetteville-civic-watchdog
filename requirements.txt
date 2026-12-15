@@ -1,4 +1,5 @@
 streamlit
+plotly
 google-genai
 pydantic
 beautifulsoup4

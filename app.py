@@ -13,6 +13,7 @@ from urllib.parse import urljoin, urlparse, urlunparse, quote
 
 import requests
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
@@ -199,7 +200,6 @@ def init_db():
         },
     )
 
-    # Backfill blank meeting_year values for existing rows
     for m_row in cur.execute("SELECT id, meeting_date, meeting_year, source_title, source_url, created_at FROM meetings WHERE COALESCE(meeting_year, '') = ''").fetchall():
         yr = extract_year_from_text(m_row["meeting_date"], m_row["source_title"], m_row["source_url"], m_row["created_at"])
         cur.execute("UPDATE meetings SET meeting_year = ? WHERE id = ?", (yr, m_row["id"]))
@@ -644,8 +644,67 @@ def send_smtp_email(conn, to_email: str, subject: str, body: str):
         server.send_message(msg)
 
 # ==========================================
-# 7. Reusable Body Workspace & Glossary UI
+# 7. Reusable Body Workspace, Chart & Glossary UI
 # ==========================================
+def render_spending_pie_chart(df_spending: pd.DataFrame, section_label: str, yr_suffix: str, key_prefix: str):
+    if df_spending.empty or df_spending["Amount"].sum() <= 0:
+        st.info(f"No spending items with dollar amounts to chart for {section_label}{yr_suffix}.")
+        return
+
+    st.subheader(f"🥧 {section_label}{yr_suffix} — Spending Breakdown Chart")
+    c_dim, c_top, c_donut = st.columns([1.8, 1.4, 1.2])
+    group_choice = c_dim.selectbox(
+        "Group slices by",
+        ["Vendor", "Fund", "Date"],
+        key=f"pie_grp_{key_prefix}",
+    )
+    top_n = c_top.slider(
+        "Top slices (rest -> Other)",
+        min_value=3,
+        max_value=12,
+        value=7,
+        key=f"pie_top_{key_prefix}",
+    )
+    as_donut = c_donut.checkbox(
+        "Donut hole",
+        value=True,
+        key=f"pie_donut_{key_prefix}",
+    )
+
+    grouped = (
+        df_spending.groupby(group_choice, dropna=False)["Amount"]
+        .sum()
+        .reset_index()
+    )
+    grouped[group_choice] = grouped[group_choice].fillna("Unspecified").astype(str)
+    grouped = grouped[grouped["Amount"] > 0].sort_values("Amount", ascending=False)
+
+    if len(grouped) > top_n:
+        head_df = grouped.iloc[:top_n].copy()
+        other_sum = float(grouped.iloc[top_n:]["Amount"].sum())
+        head_df = pd.concat(
+            [head_df, pd.DataFrame([{group_choice: "Other", "Amount": other_sum}])],
+            ignore_index=True,
+        )
+        chart_df = head_df
+    else:
+        chart_df = grouped
+
+    fig = px.pie(
+        chart_df,
+        names=group_choice,
+        values="Amount",
+        hole=0.42 if as_donut else 0.0,
+        title=f"{section_label}{yr_suffix} Spending by {group_choice}",
+    )
+    fig.update_traces(
+        textposition="inside",
+        textinfo="percent+label",
+        hovertemplate="<b>%{label}</b><br>Amount: $%{value:,.2f}<br>Share: %{percent}<extra></extra>",
+    )
+    fig.update_layout(margin=dict(t=45, b=20, l=10, r=10), height=370)
+    st.plotly_chart(fig, use_container_width=True)
+
 def render_inline_jargon_helper(api_key: str, town: str, state: str, key_prefix: str):
     with st.expander("💡 Quick Term Explainer (Grants, Zoning Codes, Contracts & More)", expanded=False):
         preset = st.selectbox(
@@ -942,7 +1001,7 @@ def render_body_workspace(
     else:
         st.info(f"No {section_label} spending items recorded{yr_suffix} yet.")
 
-    # --- Spending & Voting Tables ---
+    # --- Spending & Voting Tables + Interactive Spending Pie Chart ---
     st.divider()
     col_m, col_v = st.columns(2)
 
@@ -1039,6 +1098,10 @@ def render_body_workspace(
             )
         else:
             st.info(f"No {section_label} roll-call votes recorded{yr_suffix} yet.")
+
+    if not df_spending.empty:
+        st.divider()
+        render_spending_pie_chart(df_spending, section_label, yr_suffix, key_prefix=f"{body_key}_{selected_year}")
 
 # ==========================================
 # 8. Streamlit Web UI
@@ -1178,7 +1241,7 @@ if st.session_state.get("show_first_visit_tutorial"):
         g_col1.markdown(
             "**Quick Start:** **1)** Enter the access PIN or your own Gemini API key in the sidebar if prompted • "
             "**2)** Scan Fayetteville portals or upload a PDF below and click **Auto-Analyze** • "
-            "**3)** Browse **🏛️ BMA** and **🏫 School Board (FCS)** by year for briefings, spending radar, and votes • "
+            "**3)** Browse **🏛️ BMA** and **🏫 School Board (FCS)** by year for briefings, spending charts, and votes • "
             "**4)** Use **📖 Civic Glossary** for unfamiliar terms or **📬 Open Records Queue** to draft requests."
         )
         if g_col2.button("Dismiss", key="dismiss_tutorial_btn", use_container_width=True):
