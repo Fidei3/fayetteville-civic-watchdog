@@ -235,6 +235,46 @@ def looks_like_guest_or_non_member(name: str) -> bool:
         return True
     return any(kw in low for kw in NON_MEMBER_KEYWORDS)
 
+def resolve_canonical_official_name(conn, raw_name: str, body_key: str = "") -> str:
+    clean = " ".join((raw_name or "").strip().split())
+    if not clean:
+        return ""
+    ck = canonical_member_key(clean)
+    if not ck:
+        return clean
+
+    if body_key in ("bma", "school"):
+        r_rows = conn.execute(
+            "SELECT official_name FROM official_roster WHERE body_key = ? AND active = 1",
+            (body_key,),
+        ).fetchall()
+    else:
+        r_rows = conn.execute("SELECT official_name FROM official_roster WHERE active = 1").fetchall()
+
+    for r in r_rows:
+        r_clean = " ".join((r["official_name"] or "").strip().split())
+        if canonical_member_key(r_clean) == ck:
+            return r_clean
+
+    for sql in (
+        "SELECT official_name FROM official_terms WHERE official_name != ''",
+        "SELECT official_name FROM attendance WHERE official_name != ''",
+    ):
+        for r in conn.execute(sql).fetchall():
+            existing_clean = " ".join((r["official_name"] or "").strip().split())
+            if canonical_member_key(existing_clean) == ck:
+                return existing_clean
+
+    return clean
+
+def _infer_body_key_from_name_or_url(body_name: str = "", source_url: str = "") -> str:
+    low = f"{(body_name or '').lower()} {(source_url or '').lower()}"
+    if any(k in low for k in ("mayor", "alderman", "aldermen", "bma", "council", "fayettevilletn.com")):
+        return "bma"
+    if any(k in low for k in ("school", "education", "fcs", "fcsboe.org")):
+        return "school"
+    return ""
+
 def _ensure_columns(cur, table_name: str, new_cols: dict[str, str]):
     existing = {row["name"] for row in cur.execute(f"PRAGMA table_info({table_name})").fetchall()}
     for col, col_def in new_cols.items():
@@ -391,15 +431,16 @@ def ensure_db_ready() -> str:
         WHERE v.meeting_id IS NOT NULL AND TRIM(COALESCE(v.official_name, '')) != ''
         """
     ).fetchall():
-        st_val = "Absent" if (v_row["vote"] or "").strip().lower() == "absent" else "Present"
-        fy_clean = normalize_fy_label(v_row["fy_val"], v_row["meeting_date"])
-        cur.execute(
-            """
-            INSERT OR IGNORE INTO attendance (meeting_id, meeting_date, fiscal_year, body_name, official_name, status)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (v_row["meeting_id"], v_row["meeting_date"], fy_clean, v_row["b_name"], v_row["official_name"].strip(), st_val),
-        )
+        if not looks_like_guest_or_non_member(v_row["official_name"]):
+            st_val = "Absent" if (v_row["vote"] or "").strip().lower() == "absent" else "Present"
+            fy_clean = normalize_fy_label(v_row["fy_val"], v_row["meeting_date"])
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO attendance (meeting_id, meeting_date, fiscal_year, body_name, official_name, status)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (v_row["meeting_id"], v_row["meeting_date"], fy_clean, v_row["b_name"], v_row["official_name"].strip(), st_val),
+            )
 
     conn.commit()
     conn.close()
@@ -1068,30 +1109,66 @@ def save_analysis(
     content_hash: str = "",
 ):
     fy_label = resolve_meeting_fiscal_year(analysis, source_title=source_title, source_url=source_url)
+    b_key = _infer_body_key_from_name_or_url(analysis.body_name, source_url)
     cur = conn.cursor()
     alerts_payload = [a.model_dump() for a in analysis.key_alerts]
-    cur.execute(
-        """INSERT INTO meetings
-           (meeting_date, fiscal_year, body_name, source_title, source_url, local_pdf_path, content_hash, adopted_budget_usd, budget_context, executive_summary, alerts_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (
-            analysis.meeting_date,
-            fy_label,
-            analysis.body_name,
-            source_title,
-            source_url,
-            local_pdf_path,
-            content_hash,
-            float(analysis.adopted_budget_usd or 0.0),
-            (analysis.budget_context or "").strip(),
-            analysis.executive_summary,
-            json.dumps(alerts_payload),
-            datetime.now().isoformat(),
-        ),
-    )
-    meeting_id = cur.lastrowid
+    now_iso = datetime.now().isoformat()
+
+    existing = find_existing_meeting(conn, content_hash=content_hash, source_url=source_url)
+    if existing:
+        meeting_id = existing["id"]
+        cur.execute(
+            """UPDATE meetings
+               SET meeting_date = ?, fiscal_year = ?, body_name = ?, source_title = ?,
+                   source_url = COALESCE(NULLIF(?, ''), source_url),
+                   local_pdf_path = COALESCE(NULLIF(?, ''), local_pdf_path),
+                   content_hash = COALESCE(NULLIF(?, ''), content_hash),
+                   adopted_budget_usd = ?, budget_context = ?, executive_summary = ?,
+                   alerts_json = ?, created_at = ?
+               WHERE id = ?""",
+            (
+                analysis.meeting_date,
+                fy_label,
+                analysis.body_name,
+                source_title,
+                source_url,
+                local_pdf_path,
+                content_hash,
+                float(analysis.adopted_budget_usd or 0.0),
+                (analysis.budget_context or "").strip(),
+                analysis.executive_summary,
+                json.dumps(alerts_payload),
+                now_iso,
+                meeting_id,
+            ),
+        )
+        cur.execute("DELETE FROM votes WHERE meeting_id = ?", (meeting_id,))
+        cur.execute("DELETE FROM spending WHERE meeting_id = ?", (meeting_id,))
+        cur.execute("DELETE FROM attendance WHERE meeting_id = ?", (meeting_id,))
+    else:
+        cur.execute(
+            """INSERT INTO meetings
+               (meeting_date, fiscal_year, body_name, source_title, source_url, local_pdf_path, content_hash, adopted_budget_usd, budget_context, executive_summary, alerts_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                analysis.meeting_date,
+                fy_label,
+                analysis.body_name,
+                source_title,
+                source_url,
+                local_pdf_path,
+                content_hash,
+                float(analysis.adopted_budget_usd or 0.0),
+                (analysis.budget_context or "").strip(),
+                analysis.executive_summary,
+                json.dumps(alerts_payload),
+                now_iso,
+            ),
+        )
+        meeting_id = cur.lastrowid
 
     for v in analysis.votes:
+        norm_official = resolve_canonical_official_name(conn, v.official_name, body_key=b_key)
         cur.execute(
             """INSERT INTO votes (meeting_id, meeting_date, fiscal_year, body_name, official_name, motion_summary, vote, page_number, exact_quote)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -1100,30 +1177,29 @@ def save_analysis(
                 analysis.meeting_date,
                 fy_label,
                 analysis.body_name,
-                v.official_name,
+                norm_official or v.official_name,
                 v.motion_summary,
                 v.vote,
                 v.page_number,
                 v.exact_quote,
             ),
         )
-        off_clean = " ".join((v.official_name or "").strip().split())
-        if off_clean and not looks_like_guest_or_non_member(off_clean):
+        if norm_official and not looks_like_guest_or_non_member(norm_official):
             st_inferred = "Absent" if (v.vote or "").strip().lower() == "absent" else "Present"
             cur.execute(
                 """INSERT OR REPLACE INTO attendance (meeting_id, meeting_date, fiscal_year, body_name, official_name, status)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (meeting_id, analysis.meeting_date, fy_label, analysis.body_name, off_clean, st_inferred),
+                (meeting_id, analysis.meeting_date, fy_label, analysis.body_name, norm_official, st_inferred),
             )
 
     for att in analysis.attendance:
-        off_clean = " ".join((att.official_name or "").strip().split())
-        if off_clean and not looks_like_guest_or_non_member(off_clean):
+        norm_official = resolve_canonical_official_name(conn, att.official_name, body_key=b_key)
+        if norm_official and not looks_like_guest_or_non_member(norm_official):
             st_val = "Absent" if (att.status or "").strip().lower() == "absent" else "Present"
             cur.execute(
                 """INSERT OR REPLACE INTO attendance (meeting_id, meeting_date, fiscal_year, body_name, official_name, status)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (meeting_id, analysis.meeting_date, fy_label, analysis.body_name, off_clean, st_val),
+                (meeting_id, analysis.meeting_date, fy_label, analysis.body_name, norm_official, st_val),
             )
 
     for s in analysis.spending_items:
@@ -1386,6 +1462,38 @@ def build_spending_pie_figure(df_spending: pd.DataFrame, chart_title: str, group
     )
     return fig
 
+def build_multi_fy_spending_figure(conn, fy_options: list[str]) -> px.bar:
+    chrono_fys = sorted(fy_options)
+    records = []
+    for fy in chrono_fys:
+        df_b = load_body_spending_df(conn, "bma", fy)
+        df_s = load_body_spending_df(conn, "school", fy)
+        b_amt = float(df_b["Amount"].sum()) if not df_b.empty else 0.0
+        s_amt = float(df_s["Amount"].sum()) if not df_s.empty else 0.0
+        records.append({"Fiscal Year": fy, "Governing Body": "BMA", "Spending ($)": b_amt})
+        records.append({"Fiscal Year": fy, "Governing Body": "School Board (FCS)", "Spending ($)": s_amt})
+
+    df_multi = pd.DataFrame(records)
+    fig = px.bar(
+        df_multi,
+        x="Fiscal Year",
+        y="Spending ($)",
+        color="Governing Body",
+        barmode="group",
+        title="Tracked Spending Across Fiscal Years (Jul 1 – Jun 30)",
+        color_discrete_sequence=px.colors.qualitative.Safe,
+    )
+    fig.update_traces(
+        hovertemplate="<b>%{x}</b> — %{fullData.name}<br>Tracked Spending: $%{y:,.2f}<extra></extra>",
+    )
+    fig.update_layout(
+        margin=dict(t=44, b=16, l=8, r=8),
+        height=340,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
 def render_spending_pie_chart(df_spending: pd.DataFrame, section_label: str, fy_suffix: str, key_prefix: str):
     if df_spending.empty or df_spending["Amount"].sum() <= 0:
         st.info(f"No spending items with dollar amounts to chart for {section_label}{fy_suffix}.")
@@ -1523,6 +1631,14 @@ def render_overview_tab(conn, town: str, state: str, bid_threshold: int):
                 )
             else:
                 st.info(f"No School Board (FCS) spending items recorded{fy_suffix}.")
+
+    if len(fy_options) >= 1:
+        with st.expander("Multi-FY Spending Comparison", expanded=False):
+            st.plotly_chart(
+                build_multi_fy_spending_figure(conn, fy_options),
+                use_container_width=True,
+                key="ov_multi_fy_bar",
+            )
 
     with st.expander(f"Aldermen & Board Attendance %{fy_suffix}", expanded=False):
         st.caption("Board members & aldermen only (special guests excluded). Post-election members are scored from their term start.")
