@@ -52,7 +52,7 @@ CIVIC_GLOSSARY = {
     "Ordinance": "A binding local law passed by a municipal governing body (like the Board of Mayor & Aldermen) that carries legal force and penalties, typically requiring multiple readings.",
     "Resolution": "A formal statement of policy, approval, authorization, or opinion by a council or school board—often used for contracts, budgets, appointments, or specific administrative actions rather than creating a standing code rule.",
     "Sole-Source / No-Bid Contract": "Awarding a contract to a single vendor without competitive bidding, allowed only under narrow statutory exceptions (such as a single qualified supplier or genuine emergency). Worth watching closely for cost and fairness.",
-    "Contract Splitting": "Breaking what is effectively one larger purchase or project into multiple smaller payments or purchase orders below a competitive-bidding dollar threshold. Flagged in the Money & Radar tab when cumulative payments cross your threshold.",
+    "Contract Splitting": "Breaking what is effectively one larger purchase or project into multiple smaller payments or purchase orders below a competitive-bidding dollar threshold. Flagged in the radar table when cumulative payments cross your threshold.",
     "General Fund": "The main operating pot of unrestricted local tax and fee revenue used for everyday public services like police, fire, streets, administration, and local school operations.",
     "Enterprise Fund": "A self-supporting municipal account funded by user fees (such as water, sewer, or utilities) rather than general property taxes, meant to cover its own operating and capital costs.",
     "Capital Outlay / Capital Project": "Spending on long-term physical assets or major improvements—such as buildings, roofs, buses, heavy equipment, or infrastructure—rather than day-to-day supplies or salaries.",
@@ -63,12 +63,26 @@ CIVIC_GLOSSARY = {
     "TPRA (Tennessee Public Records Act)": "Tennessee's open-records law (T.C.A. § 10-7-503 et seq.), giving Tennessee citizens the right to inspect and receive copies of non-exempt government records, with a 7-business-day statutory response benchmark.",
 }
 
+NON_MEMBER_KEYWORDS = (
+    "guest", "special guest", "visitor", "public comment", "citizen", "resident",
+    "presenter", "presentation", "consultant", "vendor", "contractor",
+    "staff", "employee", "director", "chief", "attorney", "counsel", "lawyer",
+    "clerk", "recorder", "finance", "superintendent", "principal", "student",
+    "audience", "speaker", "deputation", "observer", "media", "press",
+)
+
 class VoteRecord(BaseModel):
     official_name: str
     motion_summary: str
     vote: str = Field(description="Yea, Nay, Abstain, or Absent")
     page_number: int = Field(default=1, description="1-based PDF page number where this vote appears (1 if HTML/text)")
     exact_quote: str = Field(default="", description="Short 6-12 word verbatim quote from the text to locate the vote")
+
+class AttendanceRecord(BaseModel):
+    official_name: str
+    status: str = Field(default="Present", description="Present or Absent")
+    page_number: int = Field(default=1, description="1-based PDF page number where attendance is noted (1 if HTML/text)")
+    exact_quote: str = Field(default="", description="Short 6-12 word verbatim quote from the text")
 
 class SpendingItem(BaseModel):
     vendor_or_recipient: str
@@ -102,6 +116,10 @@ class MeetingAnalysis(BaseModel):
     )
     spending_items: list[SpendingItem]
     votes: list[VoteRecord]
+    attendance: list[AttendanceRecord] = Field(
+        default_factory=list,
+        description="ONLY elected/appointed governing board members or aldermen present or absent (exclude special guests, staff, presenters, and public commenters)",
+    )
 
 # ==========================================
 # 2. Fiscal Year Helpers, Cached DB & Migrations
@@ -110,83 +128,68 @@ DB_PATH = "civic_watchdog.db"
 UPLOAD_DIR = Path("saved_packets")
 UPLOAD_DIR.mkdir(exist_ok=True)
 
-def _calendar_to_fy_label(cal_year: int, month: int | None = None) -> str:
-    if month is not None and month >= 7:
-        return f"FY{cal_year + 1}"
-    return f"FY{cal_year}"
-
 def _fy_from_year_and_month(year_4digit: int, month_1_to_12: int | None) -> str:
-    """Computes FY label strictly from a 4-digit year (2000..2099) and optional month (1..12).
-    July (7) through December (12) rolls forward to year + 1; January (1) through June (6) stays year.
-    """
     if not (2000 <= year_4digit <= 2099):
         year_4digit = datetime.now().year
     if month_1_to_12 is not None and 7 <= month_1_to_12 <= 12:
         return f"FY{year_4digit + 1}"
     return f"FY{year_4digit}"
 
-
-def extract_fiscal_year_from_text(*texts: str) -> str:
-    """Extracts fiscal year (July 1 - June 30) strictly from explicit FY tags or real dates."""
-    for txt in texts:
-        if not txt:
-            continue
-        s = str(txt).strip()
-        if not s:
-            continue
-
-        # 1. Explicit FY tag like FY2027, FY 2027, FY27, FY 27
-        fy_match = re.search(r"\bFY\s*[-:]?\s*(20\d{2}|\d{2})\b", s, flags=re.IGNORECASE)
-        if fy_match:
-            raw_y = fy_match.group(1)
-            yr_num = int(raw_y) if len(raw_y) == 4 else 2000 + int(raw_y)
-            if 2000 <= yr_num <= 2099:
-                return f"FY{yr_num}"
-
-        # 2. Fiscal year range like 2026-2027 or 2026-27 -> FY2027
-        rng_match = re.search(r"\b(20\d{2})\s*[-/]\s*(20\d{2}|\d{2})\b", s)
-        if rng_match:
-            end_raw = rng_match.group(2)
-            end_yr = int(end_raw) if len(end_raw) == 4 else 2000 + int(end_raw)
-            if 2000 <= end_yr <= 2099:
-                return f"FY{end_yr}"
-
-        # 3. ISO date: YYYY-MM-DD or YYYY/MM/DD (group 1 = 4-digit year, group 2 = month)
-        iso_match = re.search(r"\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b", s)
-        if iso_match:
-            yr_num = int(iso_match.group(1))
-            mo_num = int(iso_match.group(2))
-            return _fy_from_year_and_month(yr_num, mo_num)
-
-        # 4. US date: MM/DD/YYYY or MM-DD-YYYY (group 1 = month, group 3 = 4-digit year)
-        us_match = re.search(r"\b(0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])[-/](20\d{2})\b", s)
-        if us_match:
-            mo_num = int(us_match.group(1))
-            yr_num = int(us_match.group(3))
-            return _fy_from_year_and_month(yr_num, mo_num)
-
-        # 5. Month name + 4-digit year (e.g., "June 9, 2026" or "October 12, 2026")
-        mo_word_match = re.search(
-            r"\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sep|sept|october|oct|november|nov|december|dec)\b[^\d]{0,15}\b(20\d{2})\b",
-            s,
-            flags=re.IGNORECASE,
-        )
-        if mo_word_match:
-            mo_num = MONTH_NAME_TO_NUM.get(mo_word_match.group(1).lower())
-            yr_num = int(mo_word_match.group(2))
-            return _fy_from_year_and_month(yr_num, mo_num)
-
-    # 6. Fallback: first 4-digit year (20xx) found in the text
-    for txt in texts:
-        if not txt:
-            continue
-        yr_only = re.search(r"\b(20\d{2})\b", str(txt))
-        if yr_only:
-            return _fy_from_year_and_month(int(yr_only.group(1)), None)
-
+def current_default_fy() -> str:
     now = datetime.now()
     return _fy_from_year_and_month(now.year, now.month)
 
+def _parse_single_fy_text(text: str) -> str | None:
+    if not text:
+        return None
+    s = str(text).strip()
+    if not s:
+        return None
+
+    fy_match = re.search(r"\bFY\s*[-:]?\s*(20\d{2}|\d{2})\b", s, flags=re.IGNORECASE)
+    if fy_match:
+        raw_y = fy_match.group(1)
+        yr_num = int(raw_y) if len(raw_y) == 4 else 2000 + int(raw_y)
+        if 2000 <= yr_num <= 2099:
+            return f"FY{yr_num}"
+
+    rng_match = re.search(r"\b(20\d{2})\s*[-/]\s*(20\d{2}|\d{2})\b", s)
+    if rng_match:
+        end_raw = rng_match.group(2)
+        end_yr = int(end_raw) if len(end_raw) == 4 else 2000 + int(end_raw)
+        if 2000 <= end_yr <= 2099:
+            return f"FY{end_yr}"
+
+    iso_match = re.search(r"\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b", s)
+    if iso_match:
+        return _fy_from_year_and_month(int(iso_match.group(1)), int(iso_match.group(2)))
+
+    us_match = re.search(r"\b(0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])[-/](20\d{2})\b", s)
+    if us_match:
+        return _fy_from_year_and_month(int(us_match.group(3)), int(us_match.group(1)))
+
+    mo_word_match = re.search(
+        r"\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sep|sept|october|oct|november|nov|december|dec)\b[^\d]{0,15}\b(20\d{2})\b",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if mo_word_match:
+        mo_num = MONTH_NAME_TO_NUM.get(mo_word_match.group(1).lower())
+        return _fy_from_year_and_month(int(mo_word_match.group(2)), mo_num)
+
+    yr_only = re.search(r"\b(20\d{2})\b", s)
+    if yr_only:
+        return _fy_from_year_and_month(int(yr_only.group(1)), None)
+
+    return None
+
+def extract_fiscal_year_from_text(*texts: str) -> str:
+    """Maps explicit FY tags, FY ranges, or real dates (July 1 - June 30 FY) to 'FYYYYY'."""
+    for txt in texts:
+        parsed = _parse_single_fy_text(txt)
+        if parsed:
+            return parsed
+    return current_default_fy()
 
 def normalize_fy_label(raw_fy: str, *fallbacks: str) -> str:
     cleaned = (raw_fy or "").strip()
@@ -201,6 +204,36 @@ def normalize_fy_label(raw_fy: str, *fallbacks: str) -> str:
 
 def resolve_meeting_fiscal_year(analysis: MeetingAnalysis, source_title: str = "", source_url: str = "") -> str:
     return normalize_fy_label(analysis.fiscal_year, analysis.meeting_date, source_title, source_url)
+
+def classify_meeting_doc_type(meeting_row) -> str:
+    title = (meeting_row["source_title"] or "").lower()
+    url = (meeting_row["source_url"] or "").lower()
+    summary = (meeting_row["executive_summary"] or "").lower()
+    combined = f"{title} {url}"
+
+    if "agenda" in combined and "minute" not in combined:
+        return "Agenda"
+    if "minute" in combined:
+        return "Minutes"
+    if "agenda" in title:
+        return "Agenda"
+    if "minute" in title:
+        return "Minutes"
+    if "upcoming agenda" in summary or "proposed agenda" in summary:
+        return "Agenda"
+    return "Minutes"
+
+def canonical_member_key(name: str) -> str:
+    s = " ".join((name or "").strip().split()).lower()
+    s = re.sub(r"\b(mayor|vice mayor|alderman|aldermen|ald\.?|board member|member|mr\.?|mrs\.?|ms\.?|dr\.?)\b", "", s)
+    s = re.sub(r"[^a-z0-9\s]", "", s)
+    return " ".join(s.split())
+
+def looks_like_guest_or_non_member(name: str) -> bool:
+    low = " ".join((name or "").strip().split()).lower()
+    if not low:
+        return True
+    return any(kw in low for kw in NON_MEMBER_KEYWORDS)
 
 def _ensure_columns(cur, table_name: str, new_cols: dict[str, str]):
     existing = {row["name"] for row in cur.execute(f"PRAGMA table_info({table_name})").fetchall()}
@@ -258,6 +291,29 @@ def ensure_db_ready() -> str:
             page_number INTEGER DEFAULT 1,
             exact_quote TEXT DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS attendance (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            meeting_id INTEGER,
+            meeting_date TEXT,
+            fiscal_year TEXT DEFAULT '',
+            body_name TEXT,
+            official_name TEXT,
+            status TEXT DEFAULT 'Present',
+            UNIQUE(meeting_id, official_name)
+        );
+        CREATE TABLE IF NOT EXISTS official_terms (
+            official_name TEXT PRIMARY KEY,
+            body_key TEXT DEFAULT '',
+            term_start_date TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS official_roster (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            body_key TEXT,
+            official_name TEXT,
+            term_start_date TEXT DEFAULT '',
+            active INTEGER DEFAULT 1,
+            UNIQUE(body_key, official_name)
+        );
         CREATE TABLE IF NOT EXISTS outbound_queue (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             action_type TEXT,
@@ -301,7 +357,6 @@ def ensure_db_ready() -> str:
         },
     )
 
-    # Safe one-time backfill ONLY for rows where fiscal_year is still blank/empty
     for m_row in cur.execute("SELECT id, meeting_date, source_title, source_url FROM meetings WHERE COALESCE(fiscal_year, '') = ''").fetchall():
         fy_label = normalize_fy_label("", m_row["meeting_date"], m_row["source_title"], m_row["source_url"])
         cur.execute("UPDATE meetings SET fiscal_year = ? WHERE id = ?", (fy_label, m_row["id"]))
@@ -326,6 +381,26 @@ def ensure_db_ready() -> str:
         v_fy = normalize_fy_label(parent_fy, v_row["meeting_date"])
         cur.execute("UPDATE votes SET fiscal_year = ? WHERE id = ?", (v_fy, v_row["id"]))
 
+    for v_row in cur.execute(
+        """
+        SELECT v.meeting_id, v.meeting_date, COALESCE(NULLIF(v.fiscal_year, ''), NULLIF(m.fiscal_year, '')) AS fy_val,
+               COALESCE(NULLIF(v.body_name, ''), COALESCE(m.body_name, '')) AS b_name,
+               v.official_name, v.vote
+        FROM votes v
+        LEFT JOIN meetings m ON v.meeting_id = m.id
+        WHERE v.meeting_id IS NOT NULL AND TRIM(COALESCE(v.official_name, '')) != ''
+        """
+    ).fetchall():
+        st_val = "Absent" if (v_row["vote"] or "").strip().lower() == "absent" else "Present"
+        fy_clean = normalize_fy_label(v_row["fy_val"], v_row["meeting_date"])
+        cur.execute(
+            """
+            INSERT OR IGNORE INTO attendance (meeting_id, meeting_date, fiscal_year, body_name, official_name, status)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (v_row["meeting_id"], v_row["meeting_date"], fy_clean, v_row["b_name"], v_row["official_name"].strip(), st_val),
+        )
+
     conn.commit()
     conn.close()
     return DB_PATH
@@ -348,22 +423,14 @@ def set_setting(conn, key: str, value: str):
     )
     conn.commit()
 
-def get_reported_budget(ordered_meetings, all_body_meetings, selected_fy: str = "All Fiscal Years") -> tuple[float, str, str]:
-    """Returns (budget_usd, context_note, source_label) from analyzed records."""
+def get_reported_budget(ordered_meetings) -> tuple[float, str, str]:
+    """Returns (budget_usd, context_note, source_label) for the active fiscal year."""
     for m in ordered_meetings:
         amt = float(m["adopted_budget_usd"] or 0.0)
         if amt > 0:
             ctx = (m["budget_context"] or "").strip()
             src = f"{m['body_name']} ({m['meeting_date']})"
             return amt, ctx, src
-
-    if selected_fy == "All Fiscal Years":
-        for m in all_body_meetings:
-            amt = float(m["adopted_budget_usd"] or 0.0)
-            if amt > 0:
-                ctx = (m["budget_context"] or "").strip()
-                src = f"{m['body_name']} ({m['meeting_date']})"
-                return amt, ctx, src
 
     return 0.0, "", ""
 
@@ -399,7 +466,7 @@ def resolve_host_api_key(conn) -> str:
     return get_server_gemini_key()
 
 # ==========================================
-# 3. Body & Fiscal Year Filter Helpers
+# 3. Body, Fiscal Year & Attendance Helpers
 # ==========================================
 def body_sql_filter(body_key: str, s_alias: str = "s", m_alias: str = "m") -> tuple[str, list]:
     col_body = f"LOWER(COALESCE(NULLIF({s_alias}.body_name, ''), COALESCE({m_alias}.body_name, '')))"
@@ -440,18 +507,308 @@ def meeting_body_sql_filter(body_key: str, alias: str = "m") -> tuple[str, list]
     return "1=1", []
 
 def fy_sql_filter(selected_fy: str, alias: str = "m") -> tuple[str, list]:
-    fy = (selected_fy or "").strip()
-    if not fy or fy == "All Fiscal Years":
-        return "1=1", []
+    fy = (selected_fy or "").strip() or current_default_fy()
     col_fy = f"COALESCE({alias}.fiscal_year, '')"
     return f"({col_fy} = ?)", [fy]
 
 def spending_fy_sql_filter(selected_fy: str, s_alias: str = "s", m_alias: str = "m") -> tuple[str, list]:
-    fy = (selected_fy or "").strip()
-    if not fy or fy == "All Fiscal Years":
-        return "1=1", []
+    fy = (selected_fy or "").strip() or current_default_fy()
     col_fy = f"COALESCE(NULLIF({s_alias}.fiscal_year, ''), NULLIF({m_alias}.fiscal_year, ''), '')"
     return f"({col_fy} = ?)", [fy]
+
+def get_all_available_fys(conn) -> list[str]:
+    m_rows = conn.execute("SELECT meeting_date, fiscal_year, source_title FROM meetings").fetchall()
+    s_rows = conn.execute(
+        """
+        SELECT s.meeting_date, COALESCE(NULLIF(s.fiscal_year, ''), NULLIF(m.fiscal_year, '')) AS fy_val
+        FROM spending s
+        LEFT JOIN meetings m ON s.meeting_id = m.id
+        """
+    ).fetchall()
+    fys = {
+        normalize_fy_label(r["fiscal_year"], r["meeting_date"], r["source_title"])
+        for r in m_rows
+    } | {
+        normalize_fy_label(r["fy_val"], r["meeting_date"])
+        for r in s_rows
+        if (r["fy_val"] or "").strip() or (r["meeting_date"] or "").strip()
+    }
+    ordered = sorted([y for y in fys if y], reverse=True)
+    return ordered if ordered else [current_default_fy()]
+
+def load_body_spending_df(conn, body_key: str, selected_fy: str) -> pd.DataFrame:
+    b_clause, b_params = body_sql_filter(body_key, s_alias="s", m_alias="m")
+    fy_clause, fy_params = spending_fy_sql_filter(selected_fy, s_alias="s", m_alias="m")
+    query = f"""
+        SELECT
+            s.meeting_date AS Date,
+            COALESCE(NULLIF(s.fiscal_year, ''), NULLIF(m.fiscal_year, ''), '') AS Fiscal_Year,
+            COALESCE(NULLIF(s.body_name, ''), COALESCE(m.body_name, '')) AS Body,
+            s.vendor AS Vendor,
+            s.amount_usd AS Amount,
+            s.purpose AS Purpose,
+            s.funding_source AS Fund,
+            COALESCE(s.page_number, 1) AS Page,
+            COALESCE(s.exact_quote, '') AS Quote,
+            COALESCE(m.source_url, '') AS source_url
+        FROM spending s
+        LEFT JOIN meetings m ON s.meeting_id = m.id
+        WHERE s.amount_usd > 0 AND ({b_clause}) AND ({fy_clause})
+        ORDER BY s.amount_usd DESC
+    """
+    return pd.read_sql_query(query, conn, params=list(b_params) + list(fy_params))
+
+def count_potential_splits(df_spending: pd.DataFrame, bid_threshold: int) -> int:
+    if df_spending.empty:
+        return 0
+    work = df_spending.copy()
+    work["norm_vendor"] = work["Vendor"].astype(str).str.strip().str.upper()
+    flags = 0
+    for _, grp in work.groupby("norm_vendor"):
+        if len(grp) >= 2 and float(grp["Amount"].max()) < bid_threshold and float(grp["Amount"].sum()) >= bid_threshold:
+            flags += 1
+    return flags
+
+def count_briefings_by_type_and_body(conn, selected_fy: str) -> dict:
+    fy_clause, fy_params = fy_sql_filter(selected_fy, alias="m")
+    rows = conn.execute(
+        f"""
+        SELECT m.id, m.meeting_date, m.fiscal_year, m.body_name, m.source_title, m.source_url, m.executive_summary
+        FROM meetings m
+        WHERE {fy_clause}
+        """,
+        fy_params,
+    ).fetchall()
+
+    counts = {
+        "total": len(rows),
+        "minutes": 0,
+        "agendas": 0,
+        "bma_minutes": 0,
+        "bma_agendas": 0,
+        "school_minutes": 0,
+        "school_agendas": 0,
+    }
+
+    for r in rows:
+        doc_type = classify_meeting_doc_type(r)
+        body_l = " ".join([
+            (r["body_name"] or "").lower(),
+            (r["source_title"] or "").lower(),
+            (r["source_url"] or "").lower(),
+        ])
+        is_bma = any(k in body_l for k in ("mayor", "alderman", "aldermen", "bma", "council", "fayettevilletn.com"))
+        is_school = any(k in body_l for k in ("school", "education", "fcs", "fcsboe.org"))
+
+        if doc_type == "Minutes":
+            counts["minutes"] += 1
+            if is_bma:
+                counts["bma_minutes"] += 1
+            if is_school:
+                counts["school_minutes"] += 1
+        else:
+            counts["agendas"] += 1
+            if is_bma:
+                counts["bma_agendas"] += 1
+            if is_school:
+                counts["school_agendas"] += 1
+
+    return counts
+
+def get_body_roster_map(conn, body_key: str) -> dict[str, dict]:
+    """Returns canonical_key -> {'name': display_name, 'term_start': term_start_date} for active members."""
+    if body_key not in ("bma", "school"):
+        return {}
+    rows = conn.execute(
+        "SELECT official_name, term_start_date FROM official_roster WHERE body_key = ? AND active = 1 ORDER BY official_name",
+        (body_key,),
+    ).fetchall()
+    roster: dict[str, dict] = {}
+    for r in rows:
+        disp = " ".join((r["official_name"] or "").strip().split())
+        ckey = canonical_member_key(disp)
+        if ckey:
+            roster[ckey] = {
+                "name": disp,
+                "term_start": (r["term_start_date"] or "").strip(),
+            }
+    return roster
+
+def compute_attendance_summary_df(conn, body_key: str, selected_fy: str) -> tuple[pd.DataFrame, int]:
+    """Calculates board/alderman attendance % excluding special guests and honoring post-election term starts."""
+    m_b_clause, m_b_params = meeting_body_sql_filter(body_key, alias="m")
+    fy_clause, fy_params = fy_sql_filter(selected_fy, alias="m")
+
+    meetings_rows = conn.execute(
+        f"SELECT m.id, m.meeting_date FROM meetings m WHERE ({m_b_clause}) AND ({fy_clause})",
+        list(m_b_params) + list(fy_params),
+    ).fetchall()
+
+    fy_meeting_dates: list[str] = sorted({
+        (r["meeting_date"] or "").strip()
+        for r in meetings_rows
+        if (r["meeting_date"] or "").strip()
+    })
+    total_meetings = max(
+        len(fy_meeting_dates),
+        len({(r["meeting_date"] or "").strip() or f"id:{r['id']}" for r in meetings_rows}),
+    )
+
+    att_rows = conn.execute(
+        """
+        SELECT a.official_name, a.status, a.meeting_date, a.meeting_id, COALESCE(a.body_name, '') AS body_name
+        FROM attendance a
+        LEFT JOIN meetings m ON a.meeting_id = m.id
+        WHERE COALESCE(NULLIF(a.fiscal_year, ''), COALESCE(m.fiscal_year, '')) = ?
+        """,
+        [selected_fy],
+    ).fetchall()
+
+    m_body_map = {
+        r["id"]: (
+            ((r["body_name"] or "") + " " + (r["source_title"] or "") + " " + (r["source_url"] or "")).lower()
+        )
+        for r in conn.execute("SELECT id, body_name, source_title, source_url FROM meetings").fetchall()
+    }
+
+    def _matches_body(row) -> bool:
+        if body_key not in ("bma", "school"):
+            return True
+        b_txt = (row["body_name"] or "").lower() if "body_name" in row.keys() else ""
+        if row["meeting_id"] in m_body_map:
+            b_txt = f"{b_txt} {m_body_map[row['meeting_id']]}"
+        if body_key == "bma":
+            return any(k in b_txt for k in ("mayor", "alderman", "aldermen", "bma", "council", "fayettevilletn.com"))
+        return any(k in b_txt for k in ("school", "education", "fcs", "fcsboe.org"))
+
+    roster_map = get_body_roster_map(conn, body_key)
+    has_roster = len(roster_map) > 0
+
+    filtered_att = []
+    for r in att_rows:
+        raw_nm = (r["official_name"] or "").strip()
+        if not raw_nm or not _matches_body(r):
+            continue
+        ckey = canonical_member_key(raw_nm)
+        if has_roster:
+            if ckey not in roster_map:
+                continue
+        else:
+            if looks_like_guest_or_non_member(raw_nm):
+                continue
+        filtered_att.append(r)
+
+    if total_meetings == 0 and filtered_att:
+        total_meetings = len({
+            (r["meeting_date"] or "").strip() or f"id:{r['meeting_id']}"
+            for r in filtered_att
+        })
+
+    if total_meetings == 0 or (not filtered_att and not has_roster):
+        return (
+            pd.DataFrame(columns=["Member", "Term Status", "Attended", "Absent", "Eligible Mtgs", "Attendance %"]),
+            total_meetings,
+        )
+
+    term_overrides: dict[str, str] = {}
+    for r in conn.execute("SELECT official_name, term_start_date FROM official_terms").fetchall():
+        ck = canonical_member_key(r["official_name"] or "")
+        if ck and (r["term_start_date"] or "").strip():
+            term_overrides[ck] = (r["term_start_date"] or "").strip()
+
+    for ck, r_info in roster_map.items():
+        if r_info.get("term_start"):
+            term_overrides[ck] = r_info["term_start"]
+
+    earliest_seen: dict[str, str] = {}
+    for r in conn.execute(
+        """
+        SELECT official_name, MIN(meeting_date) AS first_dt
+        FROM attendance
+        WHERE TRIM(COALESCE(official_name, '')) != '' AND TRIM(COALESCE(meeting_date, '')) != ''
+        GROUP BY LOWER(TRIM(official_name))
+        """
+    ).fetchall():
+        ck = canonical_member_key(r["official_name"] or "")
+        if ck and r["first_dt"]:
+            prev = earliest_seen.get(ck)
+            if not prev or r["first_dt"].strip() < prev:
+                earliest_seen[ck] = r["first_dt"].strip()
+
+    official_stats: dict[str, dict] = {}
+    for ck, r_info in roster_map.items():
+        official_stats[ck] = {
+            "Member": r_info["name"],
+            "present_meetings": set(),
+            "absent_meetings": set(),
+        }
+
+    for r in filtered_att:
+        clean_name = " ".join((r["official_name"] or "").strip().split())
+        ck = canonical_member_key(clean_name)
+        if not ck:
+            continue
+        display_nm = roster_map[ck]["name"] if ck in roster_map else clean_name
+        m_key = (r["meeting_date"] or "").strip() or f"id:{r['meeting_id']}"
+        is_absent = (r["status"] or "").strip().lower() == "absent"
+
+        if ck not in official_stats:
+            official_stats[ck] = {
+                "Member": display_nm,
+                "present_meetings": set(),
+                "absent_meetings": set(),
+            }
+
+        if is_absent:
+            official_stats[ck]["absent_meetings"].add(m_key)
+        else:
+            official_stats[ck]["present_meetings"].add(m_key)
+
+    if not official_stats:
+        return (
+            pd.DataFrame(columns=["Member", "Term Status", "Attended", "Absent", "Eligible Mtgs", "Attendance %"]),
+            total_meetings,
+        )
+
+    earliest_body_fy_date = fy_meeting_dates[0] if fy_meeting_dates else ""
+
+    rows_out = []
+    for ck, st_entry in official_stats.items():
+        start_dt = term_overrides.get(ck) or earliest_seen.get(ck, "")
+        present_cnt = len(st_entry["present_meetings"])
+        absent_only = st_entry["absent_meetings"] - st_entry["present_meetings"]
+        absent_cnt = len(absent_only)
+
+        if start_dt and fy_meeting_dates:
+            eligible_dates = [d for d in fy_meeting_dates if d >= start_dt]
+            eligible_cnt = max(len(eligible_dates), present_cnt + absent_cnt, 1 if (present_cnt + absent_cnt) > 0 else 0)
+        else:
+            eligible_cnt = max(total_meetings, present_cnt + absent_cnt, 1 if (present_cnt + absent_cnt) > 0 else 0)
+
+        is_new_member = bool(
+            start_dt
+            and earliest_body_fy_date
+            and start_dt > earliest_body_fy_date
+            and total_meetings > 0
+            and eligible_cnt < total_meetings
+        )
+        term_badge = f"New Term (since {start_dt})" if is_new_member else "Full FY"
+
+        pct = round((present_cnt / eligible_cnt) * 100.0, 1) if eligible_cnt > 0 else 0.0
+        rows_out.append({
+            "Member": st_entry["Member"],
+            "Term Status": term_badge,
+            "Attended": present_cnt,
+            "Absent": absent_cnt,
+            "Eligible Mtgs": eligible_cnt,
+            "Attendance %": pct,
+        })
+
+    df_out = pd.DataFrame(rows_out).sort_values(
+        by=["Attendance %", "Attended", "Member"],
+        ascending=[False, False, True],
+    )
+    return df_out, total_meetings
 
 # ==========================================
 # 4. Duplicate Detection & Cleanup Helpers
@@ -498,6 +855,7 @@ def delete_meeting(conn, meeting_id: int) -> tuple[int, int]:
                 pdf_file.unlink()
             except OSError:
                 pass
+    cur.execute("DELETE FROM attendance WHERE meeting_id = ?", (meeting_id,))
     del_votes = cur.execute("DELETE FROM votes WHERE meeting_id = ?", (meeting_id,)).rowcount
     del_spend = cur.execute("DELETE FROM spending WHERE meeting_id = ?", (meeting_id,)).rowcount
     cur.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))
@@ -622,15 +980,7 @@ def discover_portal_documents(portal_url: str, portal_label: str = "") -> list[d
                 "fy_hint": fy_hint,
             })
 
-    def sort_priority(item):
-        fy = item.get("fy_hint") or ""
-        if fy == "FY2027":
-            return 0
-        if fy == "FY2026":
-            return 1
-        return 2
-
-    discovered.sort(key=sort_priority)
+    discovered.sort(key=lambda item: item.get("fy_hint") or "", reverse=True)
     return discovered[:45]
 
 def fetch_and_prepare_url(target_url: str):
@@ -639,7 +989,7 @@ def fetch_and_prepare_url(target_url: str):
     session = make_http_session(referer=site_root)
     r = session.get(target_url, timeout=25, allow_redirects=True)
 
-    if r.status_code == 404:
+    if r.status_code in (403, 404):
         parts = [p for p in parsed.path.split("/") if p]
         for idx, segment in enumerate(parts):
             if segment.lower() in ("cms", "documentcenter", "document_center", "revize", "docs", "_assets_"):
@@ -650,7 +1000,12 @@ def fetch_and_prepare_url(target_url: str):
                     r = r_retry
                     break
 
-    r.raise_for_status()
+    if not r.ok:
+        raise requests.HTTPError(
+            f"HTTP {r.status_code} ({r.reason}) when fetching {r.url}",
+            response=r,
+        )
+
     ctype = r.headers.get("Content-Type", "").lower()
     is_pdf = "application/pdf" in ctype or r.content[:5] == b"%PDF-" or target_url.lower().split("?")[0].endswith(".pdf")
 
@@ -690,6 +1045,7 @@ def analyze_content(api_key: str, town: str, state: str, content_part, body_hint
     4. Flag any no-bid/sole-source contracts, budget amendments, tax/rate increases, rezoning, debt issuance, grant conditions, or executive sessions.
     5. Extract every dollar appropriation, disbursement total, grant, contract, or expenditure item.
     6. Extract every roll-call or recorded vote by official name (including motion maker/seconder votes when recorded). If this is an upcoming agenda with no votes yet, return an empty list for votes.
+    7. Extract attendance (official_name and status 'Present' or 'Absent') ONLY for elected or appointed aldermen or school board members—NEVER include special guests, presenters, staff, department heads, attorneys, clerks, or public commenters.
     IMPORTANT: For EVERY alert, spending_item, and vote, record the exact 1-based PDF page_number where it appears and a short 6-12 word verbatim exact_quote from that spot.
     """
     response = run_gemini_text(
@@ -751,6 +1107,25 @@ def save_analysis(
                 v.exact_quote,
             ),
         )
+        off_clean = " ".join((v.official_name or "").strip().split())
+        if off_clean and not looks_like_guest_or_non_member(off_clean):
+            st_inferred = "Absent" if (v.vote or "").strip().lower() == "absent" else "Present"
+            cur.execute(
+                """INSERT OR REPLACE INTO attendance (meeting_id, meeting_date, fiscal_year, body_name, official_name, status)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (meeting_id, analysis.meeting_date, fy_label, analysis.body_name, off_clean, st_inferred),
+            )
+
+    for att in analysis.attendance:
+        off_clean = " ".join((att.official_name or "").strip().split())
+        if off_clean and not looks_like_guest_or_non_member(off_clean):
+            st_val = "Absent" if (att.status or "").strip().lower() == "absent" else "Present"
+            cur.execute(
+                """INSERT OR REPLACE INTO attendance (meeting_id, meeting_date, fiscal_year, body_name, official_name, status)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (meeting_id, analysis.meeting_date, fy_label, analysis.body_name, off_clean, st_val),
+            )
+
     for s in analysis.spending_items:
         cur.execute(
             """INSERT INTO spending (meeting_id, meeting_date, fiscal_year, body_name, vendor, amount_usd, purpose, funding_source, page_number, exact_quote)
@@ -786,7 +1161,7 @@ def build_deep_link(source_url: str, page_number: int, exact_quote: str) -> str:
 def render_local_pdf_at_page(pdf_path: str, page_number: int):
     data = Path(pdf_path).read_bytes()
     b64 = base64.b64encode(data).decode("utf-8")
-    iframe = f'<iframe src="data:application/pdf;base64,{b64}#page={max(1, int(page_number or 1))}" width="100%" height="620px" style="border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 8px;"></iframe>'
+    iframe = f'<iframe src="data:application/pdf;base64,{b64}#page={max(1, int(page_number or 1))}" width="100%" height="560px" style="border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 8px;"></iframe>'
     st.markdown(iframe, unsafe_allow_html=True)
 
 def send_smtp_email(conn, to_email: str, subject: str, body: str):
@@ -810,7 +1185,7 @@ def send_smtp_email(conn, to_email: str, subject: str, body: str):
         server.send_message(msg)
 
 # ==========================================
-# 7. Budget Card, Workspace, Chart & Glossary UI
+# 7. Overview Tab, Workspace, Chart & Glossary UI
 # ==========================================
 def render_reported_budget_card(
     section_label: str,
@@ -820,9 +1195,7 @@ def render_reported_budget_card(
     budget_context: str,
     budget_source: str,
 ):
-    with st.container(border=True):
-        st.subheader(f"{section_label}{fy_suffix} — Reported Budget vs. Actual Fiscal-Year Spending")
-
+    with st.expander(f"Reported Budget vs. Actual Spending{fy_suffix}", expanded=False):
         if reported_budget > 0:
             remaining = reported_budget - actual_spent
             c1, c2, c3 = st.columns(3)
@@ -850,31 +1223,129 @@ def render_reported_budget_card(
             st.metric(f"Actual Spent{fy_suffix}", f"${actual_spent:,.2f}")
             st.caption("No budget figure has been extracted from the analyzed packets for this fiscal year yet.")
 
-def render_spending_pie_chart(df_spending: pd.DataFrame, section_label: str, fy_suffix: str, key_prefix: str):
-    if df_spending.empty or df_spending["Amount"].sum() <= 0:
-        st.info(f"No spending items with dollar amounts to chart for {section_label}{fy_suffix}.")
-        return
+def render_attendance_section(conn, body_key: str, section_label: str, selected_fy: str, fy_suffix: str, host_unlocked: bool = False):
+    df_att, total_meetings = compute_attendance_summary_df(conn, body_key, selected_fy)
+    roster_map = get_body_roster_map(conn, body_key)
+    roster_note = "Filtered to official board/alderman roster (special guests excluded)." if roster_map else "Special guests & non-members excluded."
 
-    st.subheader(f"{section_label}{fy_suffix} — Fiscal-Year Spending Breakdown")
-    c_dim, c_top, c_donut = st.columns([1.8, 1.4, 1.2])
-    group_choice = c_dim.selectbox(
-        "Group slices by",
-        ["Vendor", "Fund", "Date"],
-        key=f"pie_grp_{key_prefix}",
-    )
-    top_n = c_top.slider(
-        "Top slices (rest -> Other)",
-        min_value=3,
-        max_value=12,
-        value=7,
-        key=f"pie_top_{key_prefix}",
-    )
-    as_donut = c_donut.checkbox(
-        "Donut hole",
-        value=True,
-        key=f"pie_donut_{key_prefix}",
-    )
+    with st.expander(f"Member Attendance % ({len(df_att)} members){fy_suffix}", expanded=False):
+        st.caption(
+            f"Based on {total_meetings} tracked {section_label} meeting(s){fy_suffix}. "
+            f"{roster_note} Post-election members are scored only on meetings on or after their term start date."
+        )
+        if not df_att.empty:
+            st.dataframe(
+                df_att,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Attendance %": st.column_config.NumberColumn("Attendance %", format="%.1f%%"),
+                },
+            )
+        else:
+            st.info(f"No board/alderman attendance records found for {section_label}{fy_suffix} yet.")
 
+        if host_unlocked and body_key in ("bma", "school"):
+            st.divider()
+            st.markdown("**Official Board / Alderman Roster (Excludes Special Guests)**")
+            r_col1, r_col2, r_col3 = st.columns([2.1, 1.4, 1.0])
+            new_mem_name = r_col1.text_input(
+                "Add / Update Official Member",
+                placeholder="e.g., Alderman Jane Doe or Board Member John Smith",
+                key=f"roster_name_{body_key}",
+            )
+            new_mem_start = r_col2.text_input(
+                "Term Start (optional YYYY-MM-DD)",
+                placeholder="e.g., 2026-11-10",
+                key=f"roster_start_{body_key}",
+            )
+            if r_col3.button("Add Member", key=f"roster_add_{body_key}", use_container_width=True):
+                clean_m = " ".join((new_mem_name or "").strip().split())
+                t_dt = new_mem_start.strip()
+                if not clean_m:
+                    st.warning("Enter an official member's name.")
+                elif t_dt and not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", t_dt):
+                    st.warning("Term start date must be YYYY-MM-DD or left blank.")
+                else:
+                    conn.execute(
+                        """INSERT INTO official_roster (body_key, official_name, term_start_date, active)
+                           VALUES (?, ?, ?, 1)
+                           ON CONFLICT(body_key, official_name) DO UPDATE SET term_start_date = excluded.term_start_date, active = 1""",
+                        (body_key, clean_m, t_dt),
+                    )
+                    if t_dt:
+                        conn.execute(
+                            """INSERT INTO official_terms (official_name, body_key, term_start_date)
+                               VALUES (?, ?, ?)
+                               ON CONFLICT(official_name) DO UPDATE SET body_key = excluded.body_key, term_start_date = excluded.term_start_date""",
+                            (clean_m, body_key, t_dt),
+                        )
+                    conn.commit()
+                    st.success(f"Added {clean_m} to {section_label} roster.")
+                    st.rerun()
+
+            if roster_map:
+                roster_names = [info["name"] for info in roster_map.values()]
+                rem_c1, rem_c2 = st.columns([3.5, 1.5])
+                rem_pick = rem_c1.selectbox("Active Roster Members", options=roster_names, key=f"roster_rem_sel_{body_key}")
+                if rem_c2.button("Remove from Roster", key=f"roster_rem_btn_{body_key}", use_container_width=True):
+                    conn.execute(
+                        "DELETE FROM official_roster WHERE body_key = ? AND official_name = ?",
+                        (body_key, rem_pick),
+                    )
+                    conn.commit()
+                    st.success(f"Removed {rem_pick} from roster.")
+                    st.rerun()
+
+            m_b_clause, m_b_params = meeting_body_sql_filter(body_key, alias="m")
+            m_choices = conn.execute(
+                f"SELECT id, meeting_date, fiscal_year, source_title FROM meetings m WHERE {m_b_clause} ORDER BY m.meeting_date DESC, m.id DESC",
+                m_b_params,
+            ).fetchall()
+            if m_choices:
+                st.divider()
+                st.markdown("**Record or Update Member Attendance for a Meeting**")
+                m_map = {
+                    f"[{normalize_fy_label(r['fiscal_year'], r['meeting_date'], r['source_title'])}] {r['meeting_date']} — {r['source_title']}": r
+                    for r in m_choices
+                }
+                picked_m_label = st.selectbox("Meeting", options=list(m_map.keys()), key=f"att_m_sel_{body_key}")
+                picked_m = m_map[picked_m_label]
+
+                member_options = [info["name"] for info in roster_map.values()] if roster_map else sorted({
+                    " ".join((r["official_name"] or "").strip().split())
+                    for r in conn.execute("SELECT official_name FROM attendance WHERE official_name != ''").fetchall()
+                    if not looks_like_guest_or_non_member(r["official_name"] or "")
+                })
+                existing_for_m = {
+                    canonical_member_key(r["official_name"] or ""): r["status"]
+                    for r in conn.execute("SELECT official_name, status FROM attendance WHERE meeting_id = ?", (picked_m["id"],)).fetchall()
+                }
+
+                c_name, c_status, c_btn = st.columns([2.2, 1.3, 1.1])
+                official_pick = c_name.selectbox(
+                    "Board / Alderman Member",
+                    options=member_options if member_options else ["-- Add member to roster above --"],
+                    key=f"att_off_pick_{body_key}_{picked_m['id']}",
+                )
+                default_st_idx = 1 if existing_for_m.get(canonical_member_key(official_pick or ""), "Present").lower() == "absent" else 0
+                status_pick = c_status.selectbox("Status", ["Present", "Absent"], index=default_st_idx, key=f"att_st_{body_key}_{picked_m['id']}")
+
+                if c_btn.button("Save", key=f"att_save_{body_key}_{picked_m['id']}", use_container_width=True):
+                    if not official_pick or official_pick.startswith("--"):
+                        st.warning("Select a board or alderman member first.")
+                    else:
+                        m_fy = normalize_fy_label(picked_m["fiscal_year"], picked_m["meeting_date"], picked_m["source_title"])
+                        conn.execute(
+                            """INSERT OR REPLACE INTO attendance (meeting_id, meeting_date, fiscal_year, body_name, official_name, status)
+                               VALUES (?, ?, ?, ?, ?, ?)""",
+                            (picked_m["id"], picked_m["meeting_date"], m_fy, section_label, official_pick, status_pick),
+                        )
+                        conn.commit()
+                        st.success(f"Saved {official_pick} as {status_pick}.")
+                        st.rerun()
+
+def build_spending_pie_figure(df_spending: pd.DataFrame, chart_title: str, group_choice: str = "Vendor", top_n: int = 7, as_donut: bool = True):
     grouped = (
         df_spending.groupby(group_choice, dropna=False)["Amount"]
         .sum()
@@ -899,18 +1370,211 @@ def render_spending_pie_chart(df_spending: pd.DataFrame, section_label: str, fy_
         names=group_choice,
         values="Amount",
         hole=0.42 if as_donut else 0.0,
-        title=f"{section_label}{fy_suffix} Spending by {group_choice}",
+        title=chart_title,
+        color_discrete_sequence=px.colors.qualitative.Safe,
     )
     fig.update_traces(
         textposition="inside",
         textinfo="percent+label",
         hovertemplate="<b>%{label}</b><br>Amount: $%{value:,.2f}<br>Share: %{percent}<extra></extra>",
     )
-    fig.update_layout(margin=dict(t=45, b=20, l=10, r=10), height=370)
-    st.plotly_chart(fig, use_container_width=True)
+    fig.update_layout(
+        margin=dict(t=44, b=16, l=8, r=8),
+        height=350,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+def render_spending_pie_chart(df_spending: pd.DataFrame, section_label: str, fy_suffix: str, key_prefix: str):
+    if df_spending.empty or df_spending["Amount"].sum() <= 0:
+        st.info(f"No spending items with dollar amounts to chart for {section_label}{fy_suffix}.")
+        return
+
+    with st.expander(f"Spending Breakdown Chart{fy_suffix}", expanded=False):
+        c_dim, c_top, c_donut = st.columns([1.8, 1.4, 1.2])
+        group_choice = c_dim.selectbox(
+            "Group slices by",
+            ["Vendor", "Fund", "Date"],
+            key=f"pie_grp_{key_prefix}",
+        )
+        top_n = c_top.slider(
+            "Top slices (rest -> Other)",
+            min_value=3,
+            max_value=12,
+            value=7,
+            key=f"pie_top_{key_prefix}",
+        )
+        as_donut = c_donut.checkbox(
+            "Donut hole",
+            value=True,
+            key=f"pie_donut_{key_prefix}",
+        )
+
+        fig = build_spending_pie_figure(
+            df_spending,
+            chart_title=f"{section_label}{fy_suffix} Spending by {group_choice}",
+            group_choice=group_choice,
+            top_n=top_n,
+            as_donut=as_donut,
+        )
+        st.plotly_chart(fig, use_container_width=True, key=f"plotly_chart_{key_prefix}")
+
+def render_overview_tab(conn, town: str, state: str, bid_threshold: int):
+    fy_options = get_all_available_fys(conn)
+
+    top_l, top_r = st.columns([3.5, 1.3])
+    top_l.subheader(f"{town} Fiscal Overview")
+    top_l.caption(f"July 1 – June 30 fiscal year • {town}, {state}")
+    selected_fy = top_r.selectbox(
+        "Fiscal Year",
+        options=fy_options,
+        index=0,
+        label_visibility="collapsed",
+        key="overview_fy_selector",
+    )
+
+    fy_suffix = f" ({selected_fy})"
+    df_bma = load_body_spending_df(conn, "bma", selected_fy)
+    df_school = load_body_spending_df(conn, "school", selected_fy)
+
+    bma_total = float(df_bma["Amount"].sum()) if not df_bma.empty else 0.0
+    school_total = float(df_school["Amount"].sum()) if not df_school.empty else 0.0
+    combined_total = bma_total + school_total
+    splits_total = count_potential_splits(df_bma, bid_threshold) + count_potential_splits(df_school, bid_threshold)
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(f"Total FY Spending{fy_suffix}", f"${combined_total:,.0f}")
+    k2.metric(f"BMA Spending{fy_suffix}", f"${bma_total:,.0f}")
+    k3.metric(f"School Board (FCS){fy_suffix}", f"${school_total:,.0f}")
+    k4.metric(f"Potential Splits{fy_suffix}", splits_total)
+
+    doc_counts = count_briefings_by_type_and_body(conn, selected_fy)
+    b_col1, b_col2, b_col3 = st.columns(3)
+    b_col1.metric(f"Briefings{fy_suffix}", doc_counts["total"])
+    b_col2.metric(
+        f"Minutes{fy_suffix}",
+        doc_counts["minutes"],
+        delta=f"BMA {doc_counts['bma_minutes']} • FCS {doc_counts['school_minutes']}",
+        delta_color="off",
+    )
+    b_col3.metric(
+        f"Agendas{fy_suffix}",
+        doc_counts["agendas"],
+        delta=f"BMA {doc_counts['bma_agendas']} • FCS {doc_counts['school_agendas']}",
+        delta_color="off",
+    )
+
+    with st.expander("Chart Display Options", expanded=False):
+        ctrl1, ctrl2, ctrl3 = st.columns([1.6, 1.4, 1.2])
+        ctrl1.selectbox(
+            "Group slices by",
+            ["Vendor", "Fund", "Date"],
+            key=f"ov_pie_grp_{selected_fy}",
+        )
+        ctrl2.slider(
+            "Top slices per chart",
+            min_value=3,
+            max_value=12,
+            value=7,
+            key=f"ov_pie_top_{selected_fy}",
+        )
+        ctrl3.checkbox(
+            "Donut hole",
+            value=True,
+            key=f"ov_pie_donut_{selected_fy}",
+        )
+
+    home_group = st.session_state.get(f"ov_pie_grp_{selected_fy}", "Vendor")
+    home_top = st.session_state.get(f"ov_pie_top_{selected_fy}", 7)
+    home_donut = st.session_state.get(f"ov_pie_donut_{selected_fy}", True)
+
+    c_left, c_right = st.columns(2)
+    with c_left:
+        with st.container(border=True):
+            if not df_bma.empty and bma_total > 0:
+                st.plotly_chart(
+                    build_spending_pie_figure(
+                        df_bma,
+                        chart_title=f"BMA{fy_suffix} Spending by {home_group}",
+                        group_choice=home_group,
+                        top_n=home_top,
+                        as_donut=home_donut,
+                    ),
+                    use_container_width=True,
+                    key=f"ov_plotly_bma_{selected_fy}",
+                )
+            else:
+                st.info(f"No BMA spending items recorded{fy_suffix}.")
+
+    with c_right:
+        with st.container(border=True):
+            if not df_school.empty and school_total > 0:
+                st.plotly_chart(
+                    build_spending_pie_figure(
+                        df_school,
+                        chart_title=f"School Board (FCS){fy_suffix} Spending by {home_group}",
+                        group_choice=home_group,
+                        top_n=home_top,
+                        as_donut=home_donut,
+                    ),
+                    use_container_width=True,
+                    key=f"ov_plotly_school_{selected_fy}",
+                )
+            else:
+                st.info(f"No School Board (FCS) spending items recorded{fy_suffix}.")
+
+    with st.expander(f"Aldermen & Board Attendance %{fy_suffix}", expanded=False):
+        st.caption("Board members & aldermen only (special guests excluded). Post-election members are scored from their term start.")
+        df_bma_att, bma_mtgs = compute_attendance_summary_df(conn, "bma", selected_fy)
+        df_sch_att, sch_mtgs = compute_attendance_summary_df(conn, "school", selected_fy)
+        ac1, ac2 = st.columns(2)
+        with ac1:
+            st.markdown(f"**Aldermen (BMA) — {bma_mtgs} meeting(s)**")
+            if not df_bma_att.empty:
+                st.dataframe(
+                    df_bma_att,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={"Attendance %": st.column_config.NumberColumn("Attendance %", format="%.1f%%")},
+                )
+            else:
+                st.info("No BMA member attendance records yet.")
+        with ac2:
+            st.markdown(f"**School Board (FCS) — {sch_mtgs} meeting(s)**")
+            if not df_sch_att.empty:
+                st.dataframe(
+                    df_sch_att,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={"Attendance %": st.column_config.NumberColumn("Attendance %", format="%.1f%%")},
+                )
+            else:
+                st.info("No FCS board attendance records yet.")
+
+    combined_df = pd.concat([df_bma, df_school], ignore_index=True)
+    with st.expander(f"Top Recipients & Funds Summary{fy_suffix}", expanded=False):
+        if not combined_df.empty:
+            top_vendors = (
+                combined_df.groupby(["Vendor", "Body"], dropna=False)
+                .agg(Items=("Amount", "count"), Total=("Amount", "sum"))
+                .reset_index()
+                .sort_values("Total", ascending=False)
+                .head(10)
+            )
+            st.dataframe(
+                top_vendors,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Total": st.column_config.NumberColumn("Total", format="$%.2f"),
+                },
+            )
+        else:
+            st.info(f"No spending records available{fy_suffix}.")
 
 def render_inline_jargon_helper(api_key: str, town: str, state: str, key_prefix: str, allow_custom_ai: bool):
-    with st.expander("Quick Term Explainer — Grants, Zoning Codes, Contracts & More", expanded=False):
+    with st.expander("Quick Term Explainer", expanded=False):
         preset = st.selectbox(
             "Common civic & budget terms",
             ["-- Select a term --"] + list(CIVIC_GLOSSARY.keys()),
@@ -943,6 +1607,97 @@ def render_inline_jargon_helper(api_key: str, town: str, state: str, key_prefix:
             if st.session_state.get(ans_key):
                 st.markdown(st.session_state[ans_key])
 
+def _render_single_briefing_card(
+    conn,
+    m,
+    body_key: str,
+    expand_mode: str,
+    idx_m: int,
+    host_unlocked: bool,
+):
+    vote_cnt = conn.execute("SELECT COUNT(*) AS c FROM votes WHERE meeting_id = ?", (m["id"],)).fetchone()["c"]
+    spend_cnt = conn.execute("SELECT COUNT(*) AS c FROM spending WHERE meeting_id = ?", (m["id"],)).fetchone()["c"]
+    att_cnt = conn.execute("SELECT COUNT(*) AS c FROM attendance WHERE meeting_id = ?", (m["id"],)).fetchone()["c"]
+    alerts = json.loads(m["alerts_json"] or "[]")
+    m_fy = normalize_fy_label(m["fiscal_year"], m["meeting_date"], m["source_title"])
+    doc_kind = classify_meeting_doc_type(m)
+    alert_badge = f" • {len(alerts)} alert(s)" if alerts else ""
+
+    if expand_mode == "Expand All":
+        is_exp = True
+    elif expand_mode == "Top Only":
+        is_exp = (idx_m == 0)
+    else:
+        is_exp = False
+
+    with st.expander(
+        f"[{m_fy}] [{doc_kind}] {m['meeting_date']} — {m['body_name']} ({m['source_title']}) • {spend_cnt} spending / {vote_cnt} votes / {att_cnt} attendance{alert_badge}",
+        expanded=is_exp,
+    ):
+        if host_unlocked:
+            top_meta, top_del = st.columns([5.2, 1.1])
+            with top_meta:
+                src_part = f"[{m['source_title']}]({m['source_url']})" if m["source_url"] else m["source_title"]
+                st.caption(f"{m_fy} • {doc_kind} • Source: {src_part} • Analyzed {m['created_at'][:16].replace('T', ' ')}")
+            with top_del:
+                if st.button("Delete", key=f"ask_del_{body_key}_{m['id']}", use_container_width=True):
+                    st.session_state[f"confirm_del_{m['id']}"] = True
+
+            if st.session_state.get(f"confirm_del_{m['id']}"):
+                st.error(
+                    f"Permanently delete **{m['body_name']} ({m['meeting_date']})** along with **{spend_cnt} spending row(s)** and **{vote_cnt} vote record(s)**?"
+                )
+                dc1, dc2, _ = st.columns([1.4, 1, 3.2])
+                if dc1.button("Yes, Delete", key=f"yes_del_{body_key}_{m['id']}", type="primary"):
+                    delete_meeting(conn, m["id"])
+                    st.session_state.pop(f"confirm_del_{m['id']}", None)
+                    st.session_state.pop(f"preview_{m['id']}", None)
+                    st.rerun()
+                if dc2.button("Cancel", key=f"no_del_{body_key}_{m['id']}"):
+                    st.session_state.pop(f"confirm_del_{m['id']}", None)
+                    st.rerun()
+        else:
+            src_part = f"[{m['source_title']}]({m['source_url']})" if m["source_url"] else m["source_title"]
+            st.caption(f"{m_fy} • {doc_kind} • Source: {src_part}")
+
+        if float(m["adopted_budget_usd"] or 0.0) > 0:
+            b_note = f" ({m['budget_context']})" if m["budget_context"] else ""
+            st.info(f"**Reported Budget in Packet ({m_fy}):** ${float(m['adopted_budget_usd']):,.2f}{b_note}")
+
+        st.write(m["executive_summary"])
+
+        if alerts:
+            st.markdown("**Watchdog Alerts**")
+            for a_idx, a in enumerate(alerts):
+                if isinstance(a, str):
+                    summary, section, page_num, quote_txt = a, "Item", 1, ""
+                else:
+                    summary = a.get("summary", "")
+                    section = a.get("section_or_item", "Source")
+                    page_num = int(a.get("page_number", 1) or 1)
+                    quote_txt = a.get("exact_quote", "")
+
+                deep_url = build_deep_link(m["source_url"], page_num, quote_txt)
+                quote_line = f"\n\n> *\"{quote_txt}\"*" if quote_txt else ""
+
+                if deep_url:
+                    link_label = f"Jump to {section} (p. {page_num}) ↗"
+                    st.warning(f"**[{section} • p. {page_num}]** {summary} — **[{link_label}]({deep_url})**{quote_line}")
+                else:
+                    st.warning(f"**[{section} • p. {page_num}]** {summary}{quote_line}")
+
+                if m["local_pdf_path"] and Path(m["local_pdf_path"]).exists():
+                    if st.button(f"Page {page_num}", key=f"pdf_{body_key}_{m['id']}_{a_idx}"):
+                        st.session_state[f"preview_{m['id']}"] = page_num
+
+            preview_page = st.session_state.get(f"preview_{m['id']}")
+            if preview_page and m["local_pdf_path"] and Path(m["local_pdf_path"]).exists():
+                st.markdown(f"**Viewing `{m['source_title']}` — Page {preview_page}:**")
+                if st.button("Close Preview", key=f"close_pdf_{body_key}_{m['id']}"):
+                    del st.session_state[f"preview_{m['id']}"]
+                    st.rerun()
+                render_local_pdf_at_page(m["local_pdf_path"], preview_page)
+
 def render_body_workspace(
     conn,
     api_key: str,
@@ -952,13 +1707,12 @@ def render_body_workspace(
     section_label: str,
     bid_threshold: int,
     host_unlocked: bool,
-    archive_expanded_default: bool = True,
 ):
     m_b_clause, m_b_params = meeting_body_sql_filter(body_key, alias="m")
     s_b_clause, s_b_params = body_sql_filter(body_key, s_alias="s", m_alias="m")
 
     all_body_meetings = conn.execute(
-        f"SELECT m.* FROM meetings m WHERE {m_b_clause} ORDER BY m.id DESC",
+        f"SELECT m.* FROM meetings m WHERE {m_b_clause} ORDER BY m.meeting_date DESC, m.id DESC",
         m_b_params,
     ).fetchall()
 
@@ -984,9 +1738,9 @@ def render_body_workspace(
         },
         reverse=True,
     )
-    fy_options = ["All Fiscal Years"] + [y for y in available_fys if y]
+    fy_options = [y for y in available_fys if y] or [current_default_fy()]
 
-    fy_col, _ = st.columns([1.5, 3.5])
+    fy_col, _ = st.columns([1.4, 3.6])
     selected_fy = fy_col.selectbox(
         "Filter by Fiscal Year",
         options=fy_options,
@@ -1003,7 +1757,7 @@ def render_body_workspace(
     s_combined_params = list(s_b_params) + list(s_fy_params)
 
     ordered_meetings = conn.execute(
-        f"SELECT m.* FROM meetings m WHERE {m_combined_clause} ORDER BY m.id DESC",
+        f"SELECT m.* FROM meetings m WHERE {m_combined_clause} ORDER BY m.meeting_date DESC, m.id DESC",
         m_combined_params,
     ).fetchall()
 
@@ -1021,9 +1775,7 @@ def render_body_workspace(
     )
 
     total_spend_amt = float(df_all_spend["amount_usd"].sum()) if not df_all_spend.empty else 0.0
-    reported_budget, budget_context, budget_source = get_reported_budget(
-        ordered_meetings, all_body_meetings, selected_fy=selected_fy
-    )
+    reported_budget, budget_context, budget_source = get_reported_budget(ordered_meetings)
 
     split_flags_cnt = 0
     rollup_rows = []
@@ -1034,7 +1786,7 @@ def render_body_workspace(
             total_amt = float(grp["amount_usd"].sum())
             max_single = float(grp["amount_usd"].max())
             display_v = grp["vendor"].iloc[0]
-            dates_str = ", ".join(sorted(set(grp["meeting_date"].astype(str))))
+            dates_str = ", ".join(sorted(set(grp["meeting_date"].astype(str)), reverse=True))
             is_split_flag = payments >= 2 and max_single < bid_threshold and total_amt >= bid_threshold
             if is_split_flag:
                 split_flags_cnt += 1
@@ -1048,58 +1800,63 @@ def render_body_workspace(
                 "Meetings": dates_str,
             })
 
-    fy_suffix = f" ({selected_fy})" if selected_fy != "All Fiscal Years" else ""
+    fy_suffix = f" ({selected_fy})"
     m1, m2, m3, m4 = st.columns(4)
     m1.metric(f"Briefings{fy_suffix}", len(ordered_meetings))
     m2.metric(f"Watchdog Alerts{fy_suffix}", total_alerts_cnt)
     m3.metric(f"FY Spending{fy_suffix}", f"${total_spend_amt:,.0f}")
     m4.metric(f"Potential Splits{fy_suffix}", split_flags_cnt)
 
-    render_reported_budget_card(
-        section_label=section_label,
-        fy_suffix=fy_suffix,
-        actual_spent=total_spend_amt,
-        reported_budget=reported_budget,
-        budget_context=budget_context,
-        budget_source=budget_source,
-    )
-
-    render_inline_jargon_helper(api_key, town, state, key_prefix=f"inline_{body_key}", allow_custom_ai=host_unlocked)
-
-    with st.expander(f"{section_label} — Meeting Briefings ({len(ordered_meetings)})", expanded=archive_expanded_default):
-        c_search, c_sort, c_exp, c_alerts = st.columns([2.6, 1.2, 1.0, 1.0])
+    with st.expander(f"Meeting Briefings ({len(ordered_meetings)}){fy_suffix}", expanded=False):
+        c_search, c_type, c_sort, c_exp = st.columns([2.3, 1.1, 1.3, 1.0])
         briefing_search = c_search.text_input(
             "Search briefings",
             placeholder="Search topic, zoning, grant, vendor, or date...",
             label_visibility="collapsed",
             key=f"bsearch_{body_key}",
         )
+        doc_type_filter = c_type.selectbox(
+            "Document Type",
+            ["All Types", "Minutes", "Agendas"],
+            label_visibility="collapsed",
+            key=f"doctype_{body_key}",
+        )
         sort_choice = c_sort.selectbox(
             "Sort by",
-            ["Most Recently Analyzed", "Meeting Date (Newest)"],
+            ["Meeting Date (Newest)", "Most Recently Analyzed"],
+            index=0,
             label_visibility="collapsed",
             key=f"sort_{body_key}",
         )
         expand_mode = c_exp.selectbox(
             "Cards",
-            ["Top Only", "Expand All", "Collapse All"],
+            ["Collapse All", "Top Only", "Expand All"],
             label_visibility="collapsed",
             key=f"exp_{body_key}",
         )
-        only_with_alerts = c_alerts.checkbox("Alerts only", value=False, key=f"alertonly_{body_key}")
+        only_with_alerts = st.checkbox("Alerts only", value=False, key=f"alertonly_{body_key}")
 
-        if sort_choice == "Meeting Date (Newest)":
+        if sort_choice == "Most Recently Analyzed":
+            sorted_meetings = sorted(
+                ordered_meetings,
+                key=lambda r: (r["id"] or 0, r["meeting_date"] or ""),
+                reverse=True,
+            )
+        else:
             sorted_meetings = sorted(
                 ordered_meetings,
                 key=lambda r: (r["meeting_date"] or "", r["id"] or 0),
                 reverse=True,
             )
-        else:
-            sorted_meetings = ordered_meetings
 
         search_q = briefing_search.strip().lower()
         filtered_meetings = []
         for m in sorted_meetings:
+            doc_kind = classify_meeting_doc_type(m)
+            if doc_type_filter == "Minutes" and doc_kind != "Minutes":
+                continue
+            if doc_type_filter == "Agendas" and doc_kind != "Agenda":
+                continue
             alerts_raw = json.loads(m["alerts_json"] or "[]")
             if only_with_alerts and len(alerts_raw) == 0:
                 continue
@@ -1111,226 +1868,189 @@ def render_body_workspace(
                     m["source_title"] or "",
                     m["executive_summary"] or "",
                     m["alerts_json"] or "",
+                    doc_kind,
                 ]).lower()
                 if search_q not in haystack:
                     continue
             filtered_meetings.append(m)
 
-        st.caption(f"Showing {len(filtered_meetings)} of {len(sorted_meetings)} briefings{fy_suffix}")
+        minutes_list = [m for m in filtered_meetings if classify_meeting_doc_type(m) == "Minutes"]
+        agendas_list = [m for m in filtered_meetings if classify_meeting_doc_type(m) == "Agenda"]
+
+        st.caption(
+            f"Showing {len(filtered_meetings)} of {len(sorted_meetings)} briefings{fy_suffix} "
+            f"({len(minutes_list)} Minutes • {len(agendas_list)} Agendas)"
+        )
 
         if not filtered_meetings:
             st.info(f"No {section_label} briefings available{fy_suffix} yet.")
 
-        for idx_m, m in enumerate(filtered_meetings):
-            vote_cnt = conn.execute("SELECT COUNT(*) AS c FROM votes WHERE meeting_id = ?", (m["id"],)).fetchone()["c"]
-            spend_cnt = conn.execute("SELECT COUNT(*) AS c FROM spending WHERE meeting_id = ?", (m["id"],)).fetchone()["c"]
-            alerts = json.loads(m["alerts_json"] or "[]")
-            m_fy = normalize_fy_label(m["fiscal_year"], m["meeting_date"], m["source_title"])
-            alert_badge = f" • {len(alerts)} alert(s)" if alerts else ""
+        def _render_group(group_label: str, group_items: list):
+            if not group_items:
+                return
+            st.markdown(f"**{group_label} ({len(group_items)})**")
+            for idx_m, m in enumerate(group_items):
+                _render_single_briefing_card(
+                    conn=conn,
+                    m=m,
+                    body_key=body_key,
+                    expand_mode=expand_mode,
+                    idx_m=idx_m,
+                    host_unlocked=host_unlocked,
+                )
 
-            if expand_mode == "Expand All":
-                is_exp = True
-            elif expand_mode == "Collapse All":
-                is_exp = False
+        if doc_type_filter == "All Types":
+            _render_group("Minutes", minutes_list)
+            _render_group("Agendas", agendas_list)
+        elif doc_type_filter == "Minutes":
+            _render_group("Minutes", minutes_list)
+        else:
+            _render_group("Agendas", agendas_list)
+
+    render_attendance_section(
+        conn=conn,
+        body_key=body_key,
+        section_label=section_label,
+        selected_fy=selected_fy,
+        fy_suffix=fy_suffix,
+        host_unlocked=host_unlocked,
+    )
+
+    render_reported_budget_card(
+        section_label=section_label,
+        fy_suffix=fy_suffix,
+        actual_spent=total_spend_amt,
+        reported_budget=reported_budget,
+        budget_context=budget_context,
+        budget_source=budget_source,
+    )
+
+    with st.expander(f"Spending & Votes Records{fy_suffix}", expanded=False):
+        col_m, col_v = st.columns(2)
+
+        with col_m:
+            st.markdown("**Spending Items**")
+            vendor_search = st.text_input("Filter spending by vendor, purpose, or fund", key=f"vsearch_{body_key}")
+            query_m = f"""
+                SELECT
+                    s.meeting_date AS Date,
+                    COALESCE(NULLIF(s.fiscal_year, ''), NULLIF(m.fiscal_year, ''), '') AS Fiscal_Year,
+                    s.body_name AS Body,
+                    s.vendor AS Vendor,
+                    s.amount_usd AS Amount,
+                    s.purpose AS Purpose,
+                    s.funding_source AS Fund,
+                    COALESCE(s.page_number, 1) AS Page,
+                    COALESCE(s.exact_quote, '') AS Quote,
+                    COALESCE(m.source_url, '') AS source_url,
+                    COALESCE(m.local_pdf_path, '') AS local_pdf_path,
+                    COALESCE(m.source_title, '') AS source_title
+                FROM spending s
+                LEFT JOIN meetings m ON s.meeting_id = m.id
+                WHERE ({s_combined_clause})
+            """
+            params_m = list(s_combined_params)
+            if vendor_search:
+                query_m += " AND (s.vendor LIKE ? OR s.purpose LIKE ? OR s.funding_source LIKE ?)"
+                like = f"%{vendor_search}%"
+                params_m.extend([like, like, like])
+            query_m += " ORDER BY s.meeting_date DESC, s.amount_usd DESC"
+
+            df_spending = pd.read_sql_query(query_m, conn, params=params_m)
+            if not df_spending.empty:
+                df_spending["Source"] = df_spending.apply(
+                    lambda r: build_deep_link(r["source_url"], r["Page"], r["Quote"]) or None,
+                    axis=1,
+                )
+                st.metric(f"Filtered Spending Total{fy_suffix}", f"${df_spending['Amount'].sum():,.2f}")
+                display_spending = df_spending[["Date", "Fiscal_Year", "Body", "Vendor", "Amount", "Purpose", "Fund", "Page", "Source"]]
+                st.dataframe(
+                    display_spending,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Fiscal_Year": st.column_config.TextColumn("FY"),
+                        "Amount": st.column_config.NumberColumn("Amount", format="$%.2f"),
+                        "Page": st.column_config.NumberColumn("Page", format="p. %d"),
+                        "Source": st.column_config.LinkColumn("Source Link", display_text="Open Source ↗"),
+                    },
+                )
             else:
-                is_exp = (idx_m == 0)
+                st.info(f"No {section_label} spending items recorded{fy_suffix} yet.")
 
-            with st.expander(
-                f"[{m_fy}] {m['meeting_date']} — {m['body_name']} ({m['source_title']}) • {spend_cnt} spending / {vote_cnt} votes{alert_badge}",
-                expanded=is_exp,
-            ):
-                if host_unlocked:
-                    top_meta, top_del = st.columns([5.2, 1.1])
-                    with top_meta:
-                        src_part = f"[{m['source_title']}]({m['source_url']})" if m["source_url"] else m["source_title"]
-                        st.caption(f"{m_fy} • Source: {src_part} • Analyzed {m['created_at'][:16].replace('T', ' ')}")
-                    with top_del:
-                        if st.button("Delete", key=f"ask_del_{body_key}_{m['id']}", use_container_width=True):
-                            st.session_state[f"confirm_del_{m['id']}"] = True
+        with col_v:
+            st.markdown("**Recorded Votes**")
+            vote_search = st.text_input("Filter votes by official name or motion", key=f"votesearch_{body_key}")
+            query_v = f"""
+                SELECT
+                    v.meeting_date AS Date,
+                    COALESCE(NULLIF(v.fiscal_year, ''), NULLIF(m.fiscal_year, ''), '') AS Fiscal_Year,
+                    v.body_name AS Body,
+                    v.official_name AS Official,
+                    v.vote AS Vote,
+                    v.motion_summary AS Motion,
+                    COALESCE(v.page_number, 1) AS Page,
+                    COALESCE(v.exact_quote, '') AS Quote,
+                    COALESCE(m.source_url, '') AS source_url,
+                    COALESCE(m.local_pdf_path, '') AS local_pdf_path,
+                    COALESCE(m.source_title, '') AS source_title
+                FROM votes v
+                LEFT JOIN meetings m ON v.meeting_id = m.id
+                WHERE ({m_combined_clause})
+            """
+            params_v = list(m_combined_params)
+            if vote_search:
+                query_v += " AND (v.official_name LIKE ? OR v.motion_summary LIKE ?)"
+                like = f"%{vote_search}%"
+                params_v.extend([like, like])
+            query_v += " ORDER BY v.meeting_date DESC"
 
-                    if st.session_state.get(f"confirm_del_{m['id']}"):
-                        st.error(
-                            f"Permanently delete **{m['body_name']} ({m['meeting_date']})** along with **{spend_cnt} spending row(s)** and **{vote_cnt} vote record(s)**?"
-                        )
-                        dc1, dc2, _ = st.columns([1.4, 1, 3.2])
-                        if dc1.button("Yes, Delete", key=f"yes_del_{body_key}_{m['id']}", type="primary"):
-                            delete_meeting(conn, m["id"])
-                            st.session_state.pop(f"confirm_del_{m['id']}", None)
-                            st.session_state.pop(f"preview_{m['id']}", None)
-                            st.rerun()
-                        if dc2.button("Cancel", key=f"no_del_{body_key}_{m['id']}"):
-                            st.session_state.pop(f"confirm_del_{m['id']}", None)
-                            st.rerun()
-                else:
-                    src_part = f"[{m['source_title']}]({m['source_url']})" if m["source_url"] else m["source_title"]
-                    st.caption(f"{m_fy} • Source: {src_part}")
+            df_votes = pd.read_sql_query(query_v, conn, params=params_v)
+            if not df_votes.empty:
+                df_votes["Source"] = df_votes.apply(
+                    lambda r: build_deep_link(r["source_url"], r["Page"], r["Quote"]) or None,
+                    axis=1,
+                )
+                st.metric(f"Filtered Vote Records{fy_suffix}", len(df_votes))
+                display_votes = df_votes[["Date", "Fiscal_Year", "Body", "Official", "Vote", "Motion", "Page", "Source"]]
+                st.dataframe(
+                    display_votes,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Fiscal_Year": st.column_config.TextColumn("FY"),
+                        "Page": st.column_config.NumberColumn("Page", format="p. %d"),
+                        "Source": st.column_config.LinkColumn("Source Link", display_text="Open Source ↗"),
+                    },
+                )
+            else:
+                st.info(f"No {section_label} roll-call votes recorded{fy_suffix} yet.")
 
-                if float(m["adopted_budget_usd"] or 0.0) > 0:
-                    b_note = f" ({m['budget_context']})" if m["budget_context"] else ""
-                    st.info(f"**Reported Budget in Packet ({m_fy}):** ${float(m['adopted_budget_usd']):,.2f}{b_note}")
-
-                st.write(m["executive_summary"])
-
-                if alerts:
-                    st.markdown("**Watchdog Alerts**")
-                    for a_idx, a in enumerate(alerts):
-                        if isinstance(a, str):
-                            summary, section, page_num, quote_txt = a, "Item", 1, ""
-                        else:
-                            summary = a.get("summary", "")
-                            section = a.get("section_or_item", "Source")
-                            page_num = int(a.get("page_number", 1) or 1)
-                            quote_txt = a.get("exact_quote", "")
-
-                        deep_url = build_deep_link(m["source_url"], page_num, quote_txt)
-                        quote_line = f"\n\n> *\"{quote_txt}\"*" if quote_txt else ""
-
-                        if deep_url:
-                            link_label = f"Jump to {section} (p. {page_num}) ↗"
-                            st.warning(f"**[{section} • p. {page_num}]** {summary} — **[{link_label}]({deep_url})**{quote_line}")
-                        else:
-                            st.warning(f"**[{section} • p. {page_num}]** {summary}{quote_line}")
-
-                        if m["local_pdf_path"] and Path(m["local_pdf_path"]).exists():
-                            if st.button(f"Page {page_num}", key=f"pdf_{body_key}_{m['id']}_{a_idx}"):
-                                st.session_state[f"preview_{m['id']}"] = page_num
-
-                    preview_page = st.session_state.get(f"preview_{m['id']}")
-                    if preview_page and m["local_pdf_path"] and Path(m["local_pdf_path"]).exists():
-                        st.markdown(f"**Viewing `{m['source_title']}` — Page {preview_page}:**")
-                        if st.button("Close Preview", key=f"close_pdf_{body_key}_{m['id']}"):
-                            del st.session_state[f"preview_{m['id']}"]
-                            st.rerun()
-                        render_local_pdf_at_page(m["local_pdf_path"], preview_page)
-
-    st.divider()
-    rad_h1, rad_h2 = st.columns([3.2, 1.4])
-    rad_h1.subheader(f"{section_label}{fy_suffix} — Repeat-Vendor & Contract-Splitting Radar")
-    flagged_only = rad_h2.checkbox("Only flagged / repeat vendors", value=False, key=f"flagonly_{body_key}")
-
-    if rollup_rows:
-        df_rollup = pd.DataFrame(rollup_rows).sort_values(by=["Payments", "Cumulative Total"], ascending=[False, False])
-        if flagged_only:
-            df_rollup = df_rollup[df_rollup["Payments"] >= 2]
-        st.dataframe(
-            df_rollup,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "Cumulative Total": st.column_config.NumberColumn("Cumulative Total", format="$%.2f"),
-                "Largest Single Item": st.column_config.NumberColumn("Largest Single Item", format="$%.2f"),
-            },
-        )
-    else:
-        st.info(f"No {section_label} spending items recorded{fy_suffix} yet.")
-
-    st.divider()
-    col_m, col_v = st.columns(2)
-
-    with col_m:
-        st.subheader(f"{section_label}{fy_suffix} — Spending")
-        vendor_search = st.text_input("Filter spending by vendor, purpose, or fund", key=f"vsearch_{body_key}")
-        query_m = f"""
-            SELECT
-                s.meeting_date AS Date,
-                COALESCE(NULLIF(s.fiscal_year, ''), NULLIF(m.fiscal_year, ''), '') AS Fiscal_Year,
-                s.body_name AS Body,
-                s.vendor AS Vendor,
-                s.amount_usd AS Amount,
-                s.purpose AS Purpose,
-                s.funding_source AS Fund,
-                COALESCE(s.page_number, 1) AS Page,
-                COALESCE(s.exact_quote, '') AS Quote,
-                COALESCE(m.source_url, '') AS source_url,
-                COALESCE(m.local_pdf_path, '') AS local_pdf_path,
-                COALESCE(m.source_title, '') AS source_title
-            FROM spending s
-            LEFT JOIN meetings m ON s.meeting_id = m.id
-            WHERE ({s_combined_clause})
-        """
-        params_m = list(s_combined_params)
-        if vendor_search:
-            query_m += " AND (s.vendor LIKE ? OR s.purpose LIKE ? OR s.funding_source LIKE ?)"
-            like = f"%{vendor_search}%"
-            params_m.extend([like, like, like])
-        query_m += " ORDER BY s.amount_usd DESC"
-
-        df_spending = pd.read_sql_query(query_m, conn, params=params_m)
-        if not df_spending.empty:
-            df_spending["Source"] = df_spending.apply(
-                lambda r: build_deep_link(r["source_url"], r["Page"], r["Quote"]) or None,
-                axis=1,
-            )
-            st.metric(f"Filtered Spending Total{fy_suffix}", f"${df_spending['Amount'].sum():,.2f}")
-            display_spending = df_spending[["Date", "Fiscal_Year", "Body", "Vendor", "Amount", "Purpose", "Fund", "Page", "Source"]]
+    with st.expander(f"Repeat-Vendor & Contract-Splitting Radar ({split_flags_cnt} flags){fy_suffix}", expanded=False):
+        flagged_only = st.checkbox("Only flagged / repeat vendors", value=False, key=f"flagonly_{body_key}")
+        if rollup_rows:
+            df_rollup = pd.DataFrame(rollup_rows).sort_values(by=["Payments", "Cumulative Total"], ascending=[False, False])
+            if flagged_only:
+                df_rollup = df_rollup[df_rollup["Payments"] >= 2]
             st.dataframe(
-                display_spending,
+                df_rollup,
                 use_container_width=True,
                 hide_index=True,
                 column_config={
-                    "Fiscal_Year": st.column_config.TextColumn("FY"),
-                    "Amount": st.column_config.NumberColumn("Amount", format="$%.2f"),
-                    "Page": st.column_config.NumberColumn("Page", format="p. %d"),
-                    "Source": st.column_config.LinkColumn("Source Link", display_text="Open Source ↗"),
+                    "Cumulative Total": st.column_config.NumberColumn("Cumulative Total", format="$%.2f"),
+                    "Largest Single Item": st.column_config.NumberColumn("Largest Single Item", format="$%.2f"),
                 },
             )
         else:
             st.info(f"No {section_label} spending items recorded{fy_suffix} yet.")
 
-    with col_v:
-        st.subheader(f"{section_label}{fy_suffix} — Votes")
-        vote_search = st.text_input("Filter votes by official name or motion", key=f"votesearch_{body_key}")
-        query_v = f"""
-            SELECT
-                v.meeting_date AS Date,
-                COALESCE(NULLIF(v.fiscal_year, ''), NULLIF(m.fiscal_year, ''), '') AS Fiscal_Year,
-                v.body_name AS Body,
-                v.official_name AS Official,
-                v.vote AS Vote,
-                v.motion_summary AS Motion,
-                COALESCE(v.page_number, 1) AS Page,
-                COALESCE(v.exact_quote, '') AS Quote,
-                COALESCE(m.source_url, '') AS source_url,
-                COALESCE(m.local_pdf_path, '') AS local_pdf_path,
-                COALESCE(m.source_title, '') AS source_title
-            FROM votes v
-            LEFT JOIN meetings m ON v.meeting_id = m.id
-            WHERE ({m_combined_clause})
-        """
-        params_v = list(m_combined_params)
-        if vote_search:
-            query_v += " AND (v.official_name LIKE ? OR v.motion_summary LIKE ?)"
-            like = f"%{vote_search}%"
-            params_v.extend([like, like])
-        query_v += " ORDER BY v.meeting_date DESC"
-
-        df_votes = pd.read_sql_query(query_v, conn, params=params_v)
-        if not df_votes.empty:
-            df_votes["Source"] = df_votes.apply(
-                lambda r: build_deep_link(r["source_url"], r["Page"], r["Quote"]) or None,
-                axis=1,
-            )
-            st.metric(f"Filtered Vote Records{fy_suffix}", len(df_votes))
-            display_votes = df_votes[["Date", "Fiscal_Year", "Body", "Official", "Vote", "Motion", "Page", "Source"]]
-            st.dataframe(
-                display_votes,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "Fiscal_Year": st.column_config.TextColumn("FY"),
-                    "Page": st.column_config.NumberColumn("Page", format="p. %d"),
-                    "Source": st.column_config.LinkColumn("Source Link", display_text="Open Source ↗"),
-                },
-            )
-        else:
-            st.info(f"No {section_label} roll-call votes recorded{fy_suffix} yet.")
-
     if not df_spending.empty:
-        st.divider()
         render_spending_pie_chart(df_spending, section_label, fy_suffix, key_prefix=f"{body_key}_{selected_fy}")
 
+    render_inline_jargon_helper(api_key, town, state, key_prefix=f"inline_{body_key}", allow_custom_ai=host_unlocked)
+
 # ==========================================
-# 8. Streamlit Web UI & Theme-Adaptive Styling
+# 8. Streamlit Web UI & Professional Styling
 # ==========================================
 st.set_page_config(
     page_title="Fayetteville Civic Watchdog",
@@ -1342,47 +2062,81 @@ st.markdown(
     """
     <style>
     .block-container {
-        padding-top: 1.5rem;
-        padding-bottom: 2.5rem;
+        padding-top: 1.35rem;
+        padding-bottom: 2.25rem;
+        max-width: 1280px;
     }
-    .cw-header-sub {
-        opacity: 0.85;
-        font-size: 0.95rem;
-        margin-top: -0.4rem;
-        margin-bottom: 0.5rem;
+    .cw-banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0.95rem 1.2rem;
+        border-radius: 12px;
+        background: linear-gradient(135deg, rgba(15, 23, 42, 0.04), rgba(15, 118, 110, 0.08));
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        margin-bottom: 0.9rem;
+    }
+    .cw-title {
+        font-size: 1.55rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        margin: 0;
+        line-height: 1.2;
+    }
+    .cw-subtitle {
+        font-size: 0.88rem;
+        opacity: 0.8;
+        margin-top: 0.25rem;
+    }
+    .cw-badge {
+        font-size: 0.78rem;
+        font-weight: 600;
+        padding: 0.3rem 0.65rem;
+        border-radius: 999px;
+        border: 1px solid rgba(148, 163, 184, 0.35);
+        background-color: var(--secondary-background-color);
+        white-space: nowrap;
     }
     [data-testid="stMetric"] {
         background-color: var(--secondary-background-color);
-        border: 1px solid rgba(148, 163, 184, 0.35);
+        border: 1px solid rgba(148, 163, 184, 0.26);
         border-radius: 10px;
-        padding: 0.75rem 1rem;
-        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+        padding: 0.7rem 0.95rem;
     }
     [data-testid="stMetricLabel"],
     [data-testid="stMetricLabel"] label,
     [data-testid="stMetricLabel"] p,
     [data-testid="stMetricLabel"] span {
         color: var(--text-color) !important;
-        opacity: 0.82;
+        opacity: 0.78;
         font-weight: 600 !important;
+        font-size: 0.82rem !important;
     }
     [data-testid="stMetricValue"],
     [data-testid="stMetricValue"] div {
         color: var(--text-color) !important;
         font-weight: 700 !important;
-    }
-    [data-testid="stMetricDelta"] {
-        color: var(--primary-color) !important;
+        font-size: 1.35rem !important;
     }
     [data-testid="stExpander"] {
         border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        margin-bottom: 0.55rem;
+    }
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 0.35rem;
+    }
+    .stTabs [data-baseweb="tab"] {
+        border-radius: 8px;
+        padding: 0.45rem 0.85rem;
+        font-weight: 600;
     }
     .cw-footer {
-        margin-top: 2.5rem;
-        padding-top: 1rem;
-        border-top: 1px solid rgba(148, 163, 184, 0.35);
-        opacity: 0.85;
-        font-size: 0.85rem;
+        margin-top: 2.2rem;
+        padding-top: 0.85rem;
+        border-top: 1px solid rgba(148, 163, 184, 0.24);
+        opacity: 0.78;
+        font-size: 0.82rem;
     }
     </style>
     """,
@@ -1410,7 +2164,7 @@ school_url = get_setting(conn, "school_url", DEFAULT_SCHOOL_URL)
 bid_threshold = int(get_setting(conn, "bid_threshold", "25000") or 25000)
 
 with st.sidebar:
-    st.title("Watchdog")
+    st.markdown("### Host Access")
 
     if not is_host_unlocked():
         with st.form("host_unlock_form", clear_on_submit=False):
@@ -1484,40 +2238,46 @@ with st.sidebar:
             st.success("Settings saved.")
             st.rerun()
 
-        st.divider()
-        st.subheader("4. Backups & Exports")
-        if Path(DB_PATH).exists():
-            st.download_button(
-                "Backup Database (.db)",
-                data=Path(DB_PATH).read_bytes(),
-                file_name=f"civic_watchdog_backup_{datetime.now().strftime('%Y%m%d')}.db",
-                mime="application/octet-stream",
-                use_container_width=True,
-            )
-        df_exp_spend = pd.read_sql_query("SELECT * FROM spending ORDER BY meeting_date DESC", conn)
-        if not df_exp_spend.empty:
-            st.download_button(
-                "Export Spending (.csv)",
-                data=df_exp_spend.to_csv(index=False).encode("utf-8"),
-                file_name=f"{town.lower()}_spending_{datetime.now().strftime('%Y%m%d')}.csv",
-                mime="text/csv",
-                use_container_width=True,
-            )
-        df_exp_votes = pd.read_sql_query("SELECT * FROM votes ORDER BY meeting_date DESC", conn)
-        if not df_exp_votes.empty:
-            st.download_button(
-                "Export Votes (.csv)",
-                data=df_exp_votes.to_csv(index=False).encode("utf-8"),
-                file_name=f"{town.lower()}_votes_{datetime.now().strftime('%Y%m%d')}.csv",
-                mime="text/csv",
-                use_container_width=True,
-            )
+        with st.expander("4. Backups & Exports", expanded=False):
+            if Path(DB_PATH).exists():
+                st.download_button(
+                    "Backup Database (.db)",
+                    data=Path(DB_PATH).read_bytes(),
+                    file_name=f"civic_watchdog_backup_{datetime.now().strftime('%Y%m%d')}.db",
+                    mime="application/octet-stream",
+                    use_container_width=True,
+                )
+            df_exp_spend = pd.read_sql_query("SELECT * FROM spending ORDER BY meeting_date DESC", conn)
+            if not df_exp_spend.empty:
+                st.download_button(
+                    "Export Spending (.csv)",
+                    data=df_exp_spend.to_csv(index=False).encode("utf-8"),
+                    file_name=f"{town.lower()}_spending_{datetime.now().strftime('%Y%m%d')}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+            df_exp_votes = pd.read_sql_query("SELECT * FROM votes ORDER BY meeting_date DESC", conn)
+            if not df_exp_votes.empty:
+                st.download_button(
+                    "Export Votes (.csv)",
+                    data=df_exp_votes.to_csv(index=False).encode("utf-8"),
+                    file_name=f"{town.lower()}_votes_{datetime.now().strftime('%Y%m%d')}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
 
 api_key = resolve_host_api_key(conn)
 
-st.title(f"{town} Civic Watchdog")
 st.markdown(
-    f'<div class="cw-header-sub">Municipal &amp; School Board Transparency Tracker &bull; {town}, {state} (July 1 &ndash; June 30 Fiscal Year)</div>',
+    f"""
+    <div class="cw-banner">
+        <div>
+            <div class="cw-title">{town} Civic Watchdog</div>
+            <div class="cw-subtitle">Municipal &amp; School Board Transparency Tracker &bull; {town}, {state}</div>
+        </div>
+        <div class="cw-badge">FY Window: Jul 1 &ndash; Jun 30</div>
+    </div>
+    """,
     unsafe_allow_html=True,
 )
 
@@ -1526,6 +2286,7 @@ if st.session_state.get("flash_notice"):
     st.info(st.session_state.pop("flash_notice"))
 
 tab_labels = [
+    "Overview",
     "BMA (Mayor & Aldermen)",
     "School Board (FCS)",
     "Civic Glossary",
@@ -1539,7 +2300,13 @@ if host_unlocked:
     ])
 
 tabs = st.tabs(tab_labels)
-tab_bma, tab_school, tab_glossary = tabs[0], tabs[1], tabs[2]
+tab_overview, tab_bma, tab_school, tab_glossary = tabs[0], tabs[1], tabs[2], tabs[3]
+
+# ==========================================
+# TAB 0: Overview (First-Arrival Landing)
+# ==========================================
+with tab_overview:
+    render_overview_tab(conn=conn, town=town, state=state, bid_threshold=bid_threshold)
 
 # ==========================================
 # TAB 1: Board of Mayor & Aldermen (BMA)
@@ -1554,7 +2321,6 @@ with tab_bma:
         section_label="Board of Mayor & Aldermen",
         bid_threshold=bid_threshold,
         host_unlocked=host_unlocked,
-        archive_expanded_default=True,
     )
 
 # ==========================================
@@ -1570,7 +2336,6 @@ with tab_school:
         section_label="School Board (FCS)",
         bid_threshold=bid_threshold,
         host_unlocked=host_unlocked,
-        archive_expanded_default=True,
     )
 
 # ==========================================
@@ -1594,7 +2359,7 @@ with tab_glossary:
 # SECRET HOST TABS (Only visible when host_unlocked == True)
 # ==========================================
 if host_unlocked:
-    tab_ingest, tab_comments, tab_foia, tab_ask = tabs[3], tabs[4], tabs[5], tabs[6]
+    tab_ingest, tab_comments, tab_foia, tab_ask = tabs[4], tabs[5], tabs[6], tabs[7]
 
     with tab_ingest:
         col_portal, col_upload = st.columns([1.25, 1.0])
@@ -1685,10 +2450,11 @@ if host_unlocked:
                         {item.get("fy_hint", "") for item in st.session_state["discovered_links"] if item.get("fy_hint")},
                         reverse=True,
                     )
+                    scan_fy_options = scan_fys if scan_fys else [current_default_fy()]
                     opt_y, opt_c1, opt_c2 = st.columns([1.4, 1.3, 1.3])
                     portal_fy_filter = opt_y.selectbox(
                         "Scan Fiscal Year",
-                        options=["All Fiscal Years"] + scan_fys,
+                        options=scan_fy_options,
                         index=0,
                         label_visibility="collapsed",
                         key="portal_fy_sel",
@@ -1703,7 +2469,7 @@ if host_unlocked:
 
                     fy_scoped_links = [
                         item for item in st.session_state["discovered_links"]
-                        if portal_fy_filter == "All Fiscal Years" or item.get("fy_hint") == portal_fy_filter
+                        if item.get("fy_hint") == portal_fy_filter
                     ]
 
                     saved_rows = conn.execute(
@@ -1803,16 +2569,19 @@ if host_unlocked:
                                 if not api_key:
                                     st.error("Set GEMINI_API_KEY in Secrets or sidebar first.")
                                 else:
-                                    with st.spinner(f"Analyzing {item['title']}..."):
-                                        part, c_hash, _, final_u = fetch_and_prepare_url(item["url"])
-                                        dup_h = find_existing_meeting(conn, content_hash=c_hash, source_url=final_u)
-                                        if dup_h and not st.session_state.get("force_up", False):
-                                            st.warning(f"Already saved as {dup_h['body_name']} ({dup_h['meeting_date']}).")
-                                        else:
-                                            analysis = analyze_content(api_key, town, state, part, body_hint=f"{item['portal']} ({item['url']})")
-                                            save_analysis(conn, item["title"], analysis, source_url=final_u, content_hash=c_hash)
-                                            st.success(f"Saved {analysis.body_name} ({analysis.meeting_date})")
-                                            st.rerun()
+                                    try:
+                                        with st.spinner(f"Analyzing {item['title']}..."):
+                                            part, c_hash, _, final_u = fetch_and_prepare_url(item["url"])
+                                            dup_h = find_existing_meeting(conn, content_hash=c_hash, source_url=final_u)
+                                            if dup_h and not st.session_state.get("force_up", False):
+                                                st.warning(f"Already saved as {dup_h['body_name']} ({dup_h['meeting_date']}).")
+                                            else:
+                                                analysis = analyze_content(api_key, town, state, part, body_hint=f"{item['portal']} ({item['url']})")
+                                                save_analysis(conn, item["title"], analysis, source_url=final_u, content_hash=c_hash)
+                                                st.success(f"Saved {analysis.body_name} ({analysis.meeting_date})")
+                                                st.rerun()
+                                    except Exception as exc:
+                                        st.error(f"Could not analyze '{item['title']}': {exc}")
 
         with col_upload:
             with st.container(border=True):
@@ -1871,7 +2640,6 @@ if host_unlocked:
                                 st.success(f"Saved: {analysis.body_name} ({analysis.meeting_date})")
                                 st.rerun()
 
-        st.divider()
         with st.expander("All Bodies Combined Archive", expanded=False):
             render_body_workspace(
                 conn=conn,
@@ -1882,7 +2650,6 @@ if host_unlocked:
                 section_label="All Bodies Combined",
                 bid_threshold=bid_threshold,
                 host_unlocked=host_unlocked,
-                archive_expanded_default=True,
             )
 
     with tab_comments:
@@ -1954,7 +2721,7 @@ if host_unlocked:
         with col_queue:
             st.subheader("Approval Queue & Tracker")
             for item in conn.execute("SELECT * FROM outbound_queue ORDER BY id DESC").fetchall():
-                with st.expander(f"#{item['id']} | {item['status']} — {item['subject']}", expanded=(item["status"] == "PENDING_APPROVAL")):
+                with st.expander(f"#{item['id']} | {item['status']} — {item['subject']}", expanded=False):
                     st.code(item["body"], language=None)
                     if item["status"] == "PENDING_APPROVAL":
                         if st.button("Mark Sent", key=f"man_{item['id']}"):
@@ -1972,7 +2739,8 @@ if host_unlocked:
             },
             reverse=True,
         )
-        ask_selected_fy = st.selectbox("Scope Question to Fiscal Year", options=["All Fiscal Years"] + [y for y in ask_fy_list if y], key="ask_fy_sel")
+        ask_fy_options = [y for y in ask_fy_list if y] or [current_default_fy()]
+        ask_selected_fy = st.selectbox("Scope Question to Fiscal Year", options=ask_fy_options, index=0, key="ask_fy_sel")
         question = st.text_input("Your Question", placeholder="Ask anything about local spending, votes, zoning, or contracts...")
         if st.button("Search Local Archive", type="primary"):
             if not api_key or not question.strip():
