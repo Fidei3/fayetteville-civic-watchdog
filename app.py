@@ -115,8 +115,19 @@ def _calendar_to_fy_label(cal_year: int, month: int | None = None) -> str:
         return f"FY{cal_year + 1}"
     return f"FY{cal_year}"
 
+def _fy_from_year_and_month(year_4digit: int, month_1_to_12: int | None) -> str:
+    """Computes FY label strictly from a 4-digit year (2000..2099) and optional month (1..12).
+    July (7) through December (12) rolls forward to year + 1; January (1) through June (6) stays year.
+    """
+    if not (2000 <= year_4digit <= 2099):
+        year_4digit = datetime.now().year
+    if month_1_to_12 is not None and 7 <= month_1_to_12 <= 12:
+        return f"FY{year_4digit + 1}"
+    return f"FY{year_4digit}"
+
+
 def extract_fiscal_year_from_text(*texts: str) -> str:
-    """Maps explicit FY tags, FY ranges, or dates (July 1 - June 30 FY) to 'FYYYYY'."""
+    """Extracts fiscal year (July 1 - June 30) strictly from explicit FY tags or real dates."""
     for txt in texts:
         if not txt:
             continue
@@ -124,32 +135,37 @@ def extract_fiscal_year_from_text(*texts: str) -> str:
         if not s:
             continue
 
+        # 1. Explicit FY tag like FY2027, FY 2027, FY27, FY 27
         fy_match = re.search(r"\bFY\s*[-:]?\s*(20\d{2}|\d{2})\b", s, flags=re.IGNORECASE)
         if fy_match:
             raw_y = fy_match.group(1)
             yr_num = int(raw_y) if len(raw_y) == 4 else 2000 + int(raw_y)
-            return f"FY{yr_num}"
+            if 2000 <= yr_num <= 2099:
+                return f"FY{yr_num}"
 
+        # 2. Fiscal year range like 2026-2027 or 2026-27 -> FY2027
         rng_match = re.search(r"\b(20\d{2})\s*[-/]\s*(20\d{2}|\d{2})\b", s)
         if rng_match:
             end_raw = rng_match.group(2)
             end_yr = int(end_raw) if len(end_raw) == 4 else 2000 + int(end_raw)
-            return f"FY{end_yr}"
+            if 2000 <= end_yr <= 2099:
+                return f"FY{end_yr}"
 
-        iso_match = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", s)
+        # 3. ISO date: YYYY-MM-DD or YYYY/MM/DD (group 1 = 4-digit year, group 2 = month)
+        iso_match = re.search(r"\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b", s)
         if iso_match:
             yr_num = int(iso_match.group(1))
             mo_num = int(iso_match.group(2))
-            if 1 <= mo_num <= 12:
-                return _calendar_to_fy_label(yr_num, mo_num)
+            return _fy_from_year_and_month(yr_num, mo_num)
 
-        us_match = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](20\d{2})\b", s)
+        # 4. US date: MM/DD/YYYY or MM-DD-YYYY (group 1 = month, group 3 = 4-digit year)
+        us_match = re.search(r"\b(0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])[-/](20\d{2})\b", s)
         if us_match:
             mo_num = int(us_match.group(1))
             yr_num = int(us_match.group(3))
-            if 1 <= mo_num <= 12:
-                return _calendar_to_fy_label(yr_num, mo_num)
+            return _fy_from_year_and_month(yr_num, mo_num)
 
+        # 5. Month name + 4-digit year (e.g., "June 9, 2026" or "October 12, 2026")
         mo_word_match = re.search(
             r"\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sep|sept|october|oct|november|nov|december|dec)\b[^\d]{0,15}\b(20\d{2})\b",
             s,
@@ -158,15 +174,19 @@ def extract_fiscal_year_from_text(*texts: str) -> str:
         if mo_word_match:
             mo_num = MONTH_NAME_TO_NUM.get(mo_word_match.group(1).lower())
             yr_num = int(mo_word_match.group(2))
-            if mo_num:
-                return _calendar_to_fy_label(yr_num, mo_num)
+            return _fy_from_year_and_month(yr_num, mo_num)
 
-        yr_only = re.search(r"\b(20\d{2})\b", s)
+    # 6. Fallback: first 4-digit year (20xx) found in the text
+    for txt in texts:
+        if not txt:
+            continue
+        yr_only = re.search(r"\b(20\d{2})\b", str(txt))
         if yr_only:
-            return _calendar_to_fy_label(int(yr_only.group(1)), None)
+            return _fy_from_year_and_month(int(yr_only.group(1)), None)
 
     now = datetime.now()
-    return _calendar_to_fy_label(now.year, now.month)
+    return _fy_from_year_and_month(now.year, now.month)
+
 
 def normalize_fy_label(raw_fy: str, *fallbacks: str) -> str:
     cleaned = (raw_fy or "").strip()
@@ -175,7 +195,8 @@ def normalize_fy_label(raw_fy: str, *fallbacks: str) -> str:
         if fy_m:
             r_y = fy_m.group(1)
             y_num = int(r_y) if len(r_y) == 4 else 2000 + int(r_y)
-            return f"FY{y_num}"
+            if 2000 <= y_num <= 2099:
+                return f"FY{y_num}"
     return extract_fiscal_year_from_text(cleaned, *fallbacks)
 
 def resolve_meeting_fiscal_year(analysis: MeetingAnalysis, source_title: str = "", source_url: str = "") -> str:
@@ -280,23 +301,30 @@ def ensure_db_ready() -> str:
         },
     )
 
-    for m_row in cur.execute("SELECT id, meeting_date, fiscal_year, source_title, source_url, created_at FROM meetings").fetchall():
-        fy_label = normalize_fy_label(
-            m_row["fiscal_year"],
-            m_row["meeting_date"],
-            m_row["source_title"],
-            m_row["source_url"],
-            m_row["created_at"],
-        )
-        if m_row["fiscal_year"] != fy_label:
-            cur.execute("UPDATE meetings SET fiscal_year = ? WHERE id = ?", (fy_label, m_row["id"]))
-        cur.execute("UPDATE votes SET fiscal_year = ? WHERE meeting_id = ? AND COALESCE(fiscal_year, '') != ?", (fy_label, m_row["id"], fy_label))
-        cur.execute("UPDATE spending SET fiscal_year = ? WHERE meeting_id = ? AND COALESCE(fiscal_year, '') != ?", (fy_label, m_row["id"], fy_label))
+    # Safe one-time backfill ONLY for rows where fiscal_year is still blank/empty
+    for m_row in cur.execute("SELECT id, meeting_date, source_title, source_url FROM meetings WHERE COALESCE(fiscal_year, '') = ''").fetchall():
+        fy_label = normalize_fy_label("", m_row["meeting_date"], m_row["source_title"], m_row["source_url"])
+        cur.execute("UPDATE meetings SET fiscal_year = ? WHERE id = ?", (fy_label, m_row["id"]))
+        cur.execute("UPDATE votes SET fiscal_year = ? WHERE meeting_id = ? AND COALESCE(fiscal_year, '') = ''", (fy_label, m_row["id"]))
+        cur.execute("UPDATE spending SET fiscal_year = ? WHERE meeting_id = ? AND COALESCE(fiscal_year, '') = ''", (fy_label, m_row["id"]))
 
-    for s_row in cur.execute("SELECT id, meeting_date, fiscal_year FROM spending").fetchall():
-        s_fy = normalize_fy_label(s_row["fiscal_year"], s_row["meeting_date"])
-        if s_row["fiscal_year"] != s_fy:
-            cur.execute("UPDATE spending SET fiscal_year = ? WHERE id = ?", (s_fy, s_row["id"]))
+    for s_row in cur.execute("SELECT id, meeting_id, meeting_date FROM spending WHERE COALESCE(fiscal_year, '') = ''").fetchall():
+        parent_fy = ""
+        if s_row["meeting_id"] is not None:
+            p_row = cur.execute("SELECT fiscal_year FROM meetings WHERE id = ?", (s_row["meeting_id"],)).fetchone()
+            if p_row and (p_row["fiscal_year"] or "").strip():
+                parent_fy = p_row["fiscal_year"].strip()
+        s_fy = normalize_fy_label(parent_fy, s_row["meeting_date"])
+        cur.execute("UPDATE spending SET fiscal_year = ? WHERE id = ?", (s_fy, s_row["id"]))
+
+    for v_row in cur.execute("SELECT id, meeting_id, meeting_date FROM votes WHERE COALESCE(fiscal_year, '') = ''").fetchall():
+        parent_fy = ""
+        if v_row["meeting_id"] is not None:
+            p_row = cur.execute("SELECT fiscal_year FROM meetings WHERE id = ?", (v_row["meeting_id"],)).fetchone()
+            if p_row and (p_row["fiscal_year"] or "").strip():
+                parent_fy = p_row["fiscal_year"].strip()
+        v_fy = normalize_fy_label(parent_fy, v_row["meeting_date"])
+        cur.execute("UPDATE votes SET fiscal_year = ? WHERE id = ?", (v_fy, v_row["id"]))
 
     conn.commit()
     conn.close()
@@ -946,7 +974,7 @@ def render_body_workspace(
 
     available_fys = sorted(
         {
-            normalize_fy_label(m["fiscal_year"], m["meeting_date"], m["source_title"], m["created_at"])
+            normalize_fy_label(m["fiscal_year"], m["meeting_date"], m["source_title"])
             for m in all_body_meetings
         }
         | {
@@ -1097,7 +1125,7 @@ def render_body_workspace(
             vote_cnt = conn.execute("SELECT COUNT(*) AS c FROM votes WHERE meeting_id = ?", (m["id"],)).fetchone()["c"]
             spend_cnt = conn.execute("SELECT COUNT(*) AS c FROM spending WHERE meeting_id = ?", (m["id"],)).fetchone()["c"]
             alerts = json.loads(m["alerts_json"] or "[]")
-            m_fy = normalize_fy_label(m["fiscal_year"], m["meeting_date"], m["source_title"], m["created_at"])
+            m_fy = normalize_fy_label(m["fiscal_year"], m["meeting_date"], m["source_title"])
             alert_badge = f" • {len(alerts)} alert(s)" if alerts else ""
 
             if expand_mode == "Expand All":
@@ -1936,10 +1964,10 @@ if host_unlocked:
 
     with tab_ask:
         st.subheader(f"Ask the {town} Record")
-        ask_fys_rows = conn.execute("SELECT meeting_date, fiscal_year, source_title, created_at FROM meetings").fetchall()
+        ask_fys_rows = conn.execute("SELECT meeting_date, fiscal_year, source_title FROM meetings").fetchall()
         ask_fy_list = sorted(
             {
-                normalize_fy_label(r["fiscal_year"], r["meeting_date"], r["source_title"], r["created_at"])
+                normalize_fy_label(r["fiscal_year"], r["meeting_date"], r["source_title"])
                 for r in ask_fys_rows
             },
             reverse=True,
