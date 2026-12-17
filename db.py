@@ -300,21 +300,43 @@ def compute_attendance_summary_df(conn, body_key: str, selected_fy: str) -> tupl
     m_b_clause, m_b_params = meeting_body_sql_filter(body_key, alias="m")
     fy_clause, fy_params = fy_sql_filter(selected_fy, alias="m")
     meetings_rows = conn.execute(
-        f"SELECT m.id, m.meeting_date FROM meetings m WHERE ({m_b_clause}) AND ({fy_clause})",
+        f"""
+        SELECT m.id, m.meeting_date, m.fiscal_year, m.body_name,
+               m.source_title, m.source_url, m.executive_summary
+        FROM meetings m
+        WHERE ({m_b_clause}) AND ({fy_clause})
+        ORDER BY m.meeting_date ASC, m.id ASC
+        """,
         list(m_b_params) + list(fy_params),
     ).fetchall()
-    fy_meeting_dates = sorted({(r["meeting_date"] or "").strip() for r in meetings_rows if (r["meeting_date"] or "").strip()})
-    total_meetings = max(len(fy_meeting_dates), len({(r["meeting_date"] or "").strip() or f"id:{r['id']}" for r in meetings_rows}))
+
+    # Exclude Agendas so upcoming/proposed agendas never inflate meeting counts or absences
+    minutes_rows = [r for r in meetings_rows if classify_meeting_doc_type(r) != "Agenda"]
+    minutes_by_id = {r["id"]: r for r in minutes_rows}
+
+    fy_meeting_dates = sorted({(r["meeting_date"] or "").strip() for r in minutes_rows if (r["meeting_date"] or "").strip()})
+    minutes_keys_ordered = []
+    seen_m_keys = set()
+    for r in minutes_rows:
+        m_dt = (r["meeting_date"] or "").strip()
+        m_key = m_dt or f"id:{r['id']}"
+        if m_key not in seen_m_keys:
+            seen_m_keys.add(m_key)
+            minutes_keys_ordered.append((m_key, m_dt))
+
+    total_meetings = len(minutes_keys_ordered)
 
     att_rows = conn.execute(
         """
-        SELECT a.official_name, a.status, a.meeting_date, a.meeting_id, COALESCE(a.body_name, '') AS body_name
+        SELECT a.official_name, a.status, a.meeting_date, a.meeting_id,
+               COALESCE(a.body_name, '') AS body_name,
+               COALESCE(a.fiscal_year, '') AS att_fy,
+               COALESCE(m.fiscal_year, '') AS mtg_fy
         FROM attendance a
         LEFT JOIN meetings m ON a.meeting_id = m.id
-        WHERE COALESCE(NULLIF(a.fiscal_year, ''), COALESCE(m.fiscal_year, '')) = ?
         """,
-        [selected_fy],
     ).fetchall()
+
     m_body_map = {
         r["id"]: (((r["body_name"] or "") + " " + (r["source_title"] or "") + " " + (r["source_url"] or "")).lower())
         for r in conn.execute("SELECT id, body_name, source_title, source_url FROM meetings").fetchall()
@@ -322,12 +344,19 @@ def compute_attendance_summary_df(conn, body_key: str, selected_fy: str) -> tupl
     roster_map = get_body_roster_map(conn, body_key)
     has_roster = len(roster_map) > 0
 
-    def _matches_body(row) -> bool:
+    def _matches_body_and_fy(row) -> bool:
+        eff_fy = normalize_fy_label(row["att_fy"], row["mtg_fy"], row["meeting_date"])
+        if eff_fy != selected_fy:
+            return False
+        # Skip attendance rows tied to a meeting classified as an Agenda
+        mtg_id = row["meeting_id"]
+        if mtg_id is not None and mtg_id not in minutes_by_id and mtg_id in m_body_map:
+            return False
         if body_key not in ("bma", "school"):
             return True
         b_txt = (row["body_name"] or "").lower()
-        if row["meeting_id"] in m_body_map:
-            b_txt = f"{b_txt} {m_body_map[row['meeting_id']]}"
+        if mtg_id in m_body_map:
+            b_txt = f"{b_txt} {m_body_map[mtg_id]}"
         if body_key == "bma":
             return any(k in b_txt for k in ("mayor", "alderman", "aldermen", "bma", "council", "fayettevilletn.com"))
         return any(k in b_txt for k in ("school", "education", "fcs", "fcsboe.org"))
@@ -335,17 +364,24 @@ def compute_attendance_summary_df(conn, body_key: str, selected_fy: str) -> tupl
     filtered_att = []
     for r in att_rows:
         raw_nm = (r["official_name"] or "").strip()
-        if not raw_nm or not _matches_body(r):
+        if not raw_nm or not _matches_body_and_fy(r):
             continue
-        ckey = canonical_member_key(raw_nm)
-        if has_roster and ckey not in roster_map:
-            continue
-        if not has_roster and looks_like_guest_or_non_member(raw_nm):
+        if looks_like_guest_or_non_member(raw_nm):
             continue
         filtered_att.append(r)
 
     if total_meetings == 0 and filtered_att:
-        total_meetings = len({(r["meeting_date"] or "").strip() or f"id:{r['meeting_id']}" for r in filtered_att})
+        att_m_keys = []
+        seen_att_keys = set()
+        for r in filtered_att:
+            m_dt = (r["meeting_date"] or "").strip()
+            m_key = m_dt or f"id:{r['meeting_id']}"
+            if m_key not in seen_att_keys:
+                seen_att_keys.add(m_key)
+                att_m_keys.append((m_key, m_dt))
+        minutes_keys_ordered = att_m_keys
+        fy_meeting_dates = sorted({dt for _, dt in minutes_keys_ordered if dt})
+        total_meetings = len(minutes_keys_ordered)
 
     if total_meetings == 0 or (not filtered_att and not has_roster):
         return pd.DataFrame(columns=["Member", "Term Status", "Attended", "Absent", "Eligible Mtgs", "Attendance %"]), total_meetings
@@ -360,33 +396,56 @@ def compute_attendance_summary_df(conn, body_key: str, selected_fy: str) -> tupl
             term_overrides[ck] = info["term_start"]
 
     official_stats = {
-        ck: {"Member": info["name"], "present_meetings": set(), "absent_meetings": set()}
+        ck: {"Member": info["name"], "present_meetings": set(), "absent_meetings": set(), "from_roster": True}
         for ck, info in roster_map.items()
     }
+
     for r in filtered_att:
         clean_name = " ".join((r["official_name"] or "").strip().split())
         ck = canonical_member_key(clean_name)
         if not ck:
             continue
         m_key = (r["meeting_date"] or "").strip() or f"id:{r['meeting_id']}"
-        is_absent = (r["status"] or "").strip().lower() == "absent"
+        status_norm = " ".join((r["status"] or "").strip().lower().split())
+        is_absent = any(tok in status_norm for tok in ("absent", "excused", "not present", "unexcused")) or status_norm in ("no", "n", "false", "0")
+
         if ck not in official_stats:
-            official_stats[ck] = {"Member": roster_map[ck]["name"] if ck in roster_map else clean_name, "present_meetings": set(), "absent_meetings": set()}
+            official_stats[ck] = {
+                "Member": roster_map[ck]["name"] if ck in roster_map else clean_name,
+                "present_meetings": set(),
+                "absent_meetings": set(),
+                "from_roster": ck in roster_map,
+            }
         if is_absent:
             official_stats[ck]["absent_meetings"].add(m_key)
         else:
             official_stats[ck]["present_meetings"].add(m_key)
 
+    # For active roster members, any Minutes meeting on/after term_start where they weren't marked Present counts as Absent
     earliest_body_fy_date = fy_meeting_dates[0] if fy_meeting_dates else ""
     rows_out = []
     for ck, st_entry in official_stats.items():
         start_dt = term_overrides.get(ck, "")
+
+        if st_entry.get("from_roster") and minutes_keys_ordered:
+            for m_key, m_dt in minutes_keys_ordered:
+                if start_dt and m_dt and m_dt < start_dt:
+                    continue
+                if m_key not in st_entry["present_meetings"]:
+                    st_entry["absent_meetings"].add(m_key)
+
         present_cnt = len(st_entry["present_meetings"])
         absent_cnt = len(st_entry["absent_meetings"] - st_entry["present_meetings"])
+
         if start_dt and fy_meeting_dates:
-            eligible_cnt = max(len([d for d in fy_meeting_dates if d >= start_dt]), present_cnt + absent_cnt, 1 if (present_cnt + absent_cnt) > 0 else 0)
+            eligible_cnt = max(
+                len([d for d in fy_meeting_dates if d >= start_dt]),
+                present_cnt + absent_cnt,
+                1 if (present_cnt + absent_cnt) > 0 else 0,
+            )
         else:
             eligible_cnt = max(total_meetings, present_cnt + absent_cnt, 1 if (present_cnt + absent_cnt) > 0 else 0)
+
         is_new = bool(start_dt and earliest_body_fy_date and start_dt > earliest_body_fy_date and total_meetings > 0 and eligible_cnt < total_meetings)
         pct = round((present_cnt / eligible_cnt) * 100.0, 1) if eligible_cnt > 0 else 0.0
         rows_out.append({
